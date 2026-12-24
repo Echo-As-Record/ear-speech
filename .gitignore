@@ -1,0 +1,24 @@
+# 构建及本地开发环境
+/dist/
+/build/
+/author/
+/.venv/
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.pytest_cache/
+.DS_Store
+
+# 管理员私有成品、运行根和实例数据绝不能进模板。
+ear-delivery.json
+/staged/
+/runtime/
+/instance/
+/config.toml
+/ear.toml
+.env
+.env.*
+*.log
+*.sqlite*
+*.pem
+*.key

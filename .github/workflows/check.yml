@@ -1,0 +1,59 @@
+name: Package checks
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Standard-library tests and author package
+        run: |
+          python3 -ISB -m unittest discover -s tests -v
+          python3 -ISB tools/pack.py "$RUNNER_TEMP/author"
+          test -x "$RUNNER_TEMP/author/main.py"
+          test ! -e "$RUNNER_TEMP/author/ear-delivery.json"
+
+  # 派生仓库默认只运行离线测试。真实联调会执行模块代码，只在信任该修订后手动触发。
+  live:
+    needs: offline
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.repository == 'Echo-As-Record/ear-package-template' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: '0.13.6'
+          enable-cache: false
+      - name: Build pinned public host and prepare isolated Core
+        run: |
+          set -euo pipefail
+          checkout_at() {
+            git init -q "$RUNNER_TEMP/$1"
+            git -C "$RUNNER_TEMP/$1" fetch --depth=1 "https://github.com/Echo-As-Record/$1.git" "$2"
+            git -C "$RUNNER_TEMP/$1" checkout -q --detach FETCH_HEAD
+            test "$(git -C "$RUNNER_TEMP/$1" rev-parse HEAD)" = "$2"
+          }
+          checkout_at tenon-host 2a120cbbf22b080ad6cc1746eb320067976c1a5d
+          checkout_at Echo-As-Record 50c512331008dc32a4de8eb1884d4ed712d1e2b5
+          cargo build --manifest-path "$RUNNER_TEMP/tenon-host/Cargo.toml" --release --locked
+          uv sync --project "$RUNNER_TEMP/Echo-As-Record" --locked --no-dev --python 3.14
+          docker pull postgres:17-alpine
+      - name: Synthetic end-to-end test
+        run: |
+          python="$RUNNER_TEMP/Echo-As-Record/.venv/bin/python"
+          "$python" -ISB tests/live.py --ear "$RUNNER_TEMP/Echo-As-Record" \
+            --ear-python "$python" --tenon "$RUNNER_TEMP/tenon-host/target/release/tenon"
