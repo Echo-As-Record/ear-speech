@@ -9,7 +9,7 @@ __pycache__/
 .pytest_cache/
 .DS_Store
 
-# 管理员私有成品、运行根和实例数据绝不能进模板。
+# 管理员私有成品、运行根和实例数据绝不能进入仓库。
 ear-delivery.json
 /staged/
 /runtime/
@@ -22,3 +22,23 @@ ear-delivery.json
 *.sqlite*
 *.pem
 *.key
+
+# 受限工具、外部推理资源与音频均不随源码发布
+/decoder/
+/sources/
+/models/
+/weights/
+/private/
+peer.json
+decoder.json
+*.safetensors
+*.onnx
+*.bin
+*.pt
+*.pcm
+*.wav
+*.m4a
+*.mp4
+*.aac
+*.tar.xz
+*.tar.gz

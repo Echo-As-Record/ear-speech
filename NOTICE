@@ -1,0 +1,20 @@
+Ear Speech
+
+This repository was generated from Echo-As-Record/ear-package-template
+at 7e95a7fb9742f7752e1229739a7a7897338e5b96 (Apache-2.0).
+The example application was replaced and the integration harness, documentation
+and workflow were adapted for the speech processor.
+
+The project-owned processor, build tools, tests and documentation were extracted
+with permission for publication under Apache-2.0 from:
+https://github.com/Echo-As-Record/Echo-As-Record/tree/64030498ccd6a8def6e8f7b94e78ba448bae4f54/modules/speech
+Related tests were adapted from tests/test_speech.py, tests/test_resident.py,
+tests/test_segments.py and tests/integration/{speech,audio}.py at that revision.
+The original project history remains in the source repository.
+
+This license does not relicense third-party materials. Runtime packages built
+by the author tool include tenon-module-sdk and TENON-LICENSE (Apache-2.0).
+The optional decoder tool builds FFmpeg (LGPL-2.1-or-later configuration) and
+musl separately; keep their accompanying licenses, notices, source archives and
+rebuild instructions together when distributing that bundle. Neither those
+binaries nor inference engines, models or weights are distributed in this tree.

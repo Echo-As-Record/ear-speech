@@ -1,68 +1,50 @@
-# 从作者包到可运行模块
+# 软件包交付与升级
 
-[返回首页](../README.md) · [清单说明](package.md) · [自动化验收](testing.md)
+[首页](../README.md) · [隔离验收](testing.md) · [Core 交付契约](https://github.com/Echo-As-Record/Echo-As-Record/blob/64030498ccd6a8def6e8f7b94e78ba448bae4f54/docs/development/task-context.md)
 
-首次体验请优先跑自动化验收。以下是供作者和管理员对照的**手工检查表**，不是生产部署脚本。假定已有专用、停写的隔离环境，Core 已安装并配置到该测试实例。示例路径是占位符。只操作本人有权管理的环境。
+## 分仓不等于换装
 
-## 作者：交付代码，不交付授权
+仓库名为 `ear-speech`，Package 仍是 `demo.speech`，Module 仍是 `demo.speech.main`。本次迁移保留 `0.3.0` 清单和运行文件，不改变业务服务 2.0、任务协议 1.0 和记录格式 `demo.speech.v1`。**既有 0.3.0 安装无需因代码仓库迁移而替换。** 版本相同并不保证不同机器上构建出的包字节相同。
 
-```sh
-python3 -ISB tools/pack.py dist
-tenon --root "$TEST_ROOT" inspect "$PWD/dist"
-```
+## 作者与管理员分工
 
-[装配工具](../tools/pack.py)只复制清单和入口，拒绝已有输出目录。运行时需要 Linux、可用的 Python 3.11+ 和 GNU `env`。若改成原生程序，应明确支持的 OS、CPU 架构、外部库和数据目录。发布时另附对应许可证、源码修订、版本、变更说明、检查方法及可信校验值。不要打入 Git 元数据、虚拟环境、开发配置、个人样本、访问令牌或本地测试根。
-
-`inspect` 仅检查包，不授予权限，也不代表可以访问数据。操作者应独立核对所有程序及其依赖，不能仅凭显示名、目录名或包内自报的摘要建立信任。
-
-## 管理员：区分安装、登记、许可和用户启用
-
-以下命令从**已验证的 Ear Server 源码根目录**执行，使用它的 Python 环境。设置 `TEST_ROOT` 为测试用 Tenon 根目录、`AUTHOR` 为作者包绝对路径、`STAGED` 为尚不存在的私有目录、`CONFIG` 为同一隔离实例的 Core 配置，`CANDIDATE` 指向一份新的依赖文件。如已改名，同步替换所有示例身份。
+1. 在受信环境执行[独立装配与审批](../README.md#独立装配与审批)。作者负责核验真实入口、模型环境、解码器、运行模式和机器权限。不要把源码目录直接当作可安装包；`run`、私有固定配置、SDK 及许可证由装配器生成或收集。
+2. 管理员核对来源、文件、模型类别、声明范围、运行方式和目标实例。在新的专用私有目录暂存；按独立审批值复核指纹，不要把包自报的值自动视为批准。`ear-delivery.json` 是私有凭据，不可复制到另一安装、提交或发送给他人。检查脚本来自受信源码而非待安装目录。
+3. 将同一个受审成品交付给 Tenon 和 Ear。以下命令是**隔离新安装**的操作示意，不是自动部署脚本。先初始化独立 Core 测试库并安装 Core；宿主停写。`TENON` 为宿主程序，`RT` 为独立运行根，`AUTHOR`、`STAGED` 为绝对路径，`CONFIG` 为测试实例配置，`APPROVED` 为独立核对的指纹。先在 Core 的锁定环境运行：
 
 ```sh
 set -eu
 umask 077
-: "${TEST_ROOT:?}" "${AUTHOR:?}" "${STAGED:?}" "${CONFIG:?}" "${CANDIDATE:?}"
-test ! -e "$CANDIDATE"
+: "${TENON:?}" "${RT:?}" "${AUTHOR:?}" "${STAGED:?}" "${CONFIG:?}"
 uv run --locked python app_deploy.py stage-processor "$AUTHOR" "$STAGED"
-tenon --root "$TEST_ROOT" inspect "$STAGED"
-tenon --root "$TEST_ROOT" install "$STAGED" --approve
-uv run --locked python app_deploy.py register-processor "$STAGED" --config "$CONFIG" --approve
-uv run --locked python app_deploy.py requirements --config "$CONFIG" > "$CANDIDATE"
+"$TENON" --root "$RT" inspect "$STAGED"
 ```
 
-`stage-processor` 会额外生成 `ear-delivery.json`。只在私有目录保管它；不要将其加入仓库、发布附件或日志，不要改动已经暂存的成品。Tenon 和 Core 必须使用**同一份**暂存副本。记录登记命令返回的安装 ID 和交付修订。本例采用基础凭据，不涉及某个特定 SDK 或模型。
-
-**先停下来审阅**导出的补充依赖：`set-requires` 是整份替换，可能还涉及其他处理器和应用。仅在审核通过后继续：
+切回声音仓库的受信源码环境，确认名称、运行模式和指纹：
 
 ```sh
-tenon --root "$TEST_ROOT" set-requires ear.core.main "$CANDIDATE"
-tenon --root "$TEST_ROOT" grant ear.core.main provide ear.task_context
-tenon --root "$TEST_ROOT" grant example.text_count.main consume ear.task_context
-tenon --root "$TEST_ROOT" grant example.text_count.main provide example.count
-tenon --root "$TEST_ROOT" grant ear.core.main consume example.count
-tenon --root "$TEST_ROOT" enable ear.core.main
-tenon --root "$TEST_ROOT" enable example.text_count.main
-tenon --root "$TEST_ROOT" run
+: "${APPROVED:?}"
+checked=$(uv run --locked python -B build_package.py check "$STAGED" --staged)
+test "$checked" = "$APPROVED"
 ```
 
-Core 启动时读取已登记快照。确认两个模块均 Ready、服务版本匹配，再用合成账号查询 `GET /api/dev0-1/modules`。若用户同意完整输入范围，使用目录返回的 `installation_id` 和本人最新 `policy_revision` 更新本人开关：
+仅在检查成功且管理员明确批准后，回到 Core 环境：
 
-```http
-PUT /api/dev0-1/modules/{installation_id}/access
+```sh
+"$TENON" --root "$RT" install "$STAGED" --approve
+uv run --locked python app_deploy.py register-processor "$STAGED" \
+  --config "$CONFIG" --expected-fingerprint "$APPROVED" --approve
+uv run --locked python app_deploy.py requirements --config "$CONFIG"
 ```
 
-```json
-{"base_policy_revision":"替换为最新修订","enabled":true,"granted_permissions":[],"granted_scope_ids":[]}
-```
+`requirements` 导出所有已登记可执行处理器和应用的补充需求。核对全部输出，保留其他部署依赖，审阅完成再用 `set-requires ear.core.main` 整份设置。分别检查 Core 提供、模块消费 `ear.task_context`，以及模块提供、Core 消费 `demo.speech` 的四项许可。启用并重启后先核对实例、目录和实际绑定，再由用户决定是否启用。首传前没有授权的材料不会补扫。完整临时示例见[联调驱动](../tests/live.py)。
 
-模块启用、宿主调用许可、用户授权和服务当前可用是四个不同条件。用户只授权此后首次收到的匹配原件，不会补扫历史。用户令牌只存在于客户端与 Core 之间。
+## 旧安装与回退
 
-## 变更和回退
+- 0.1.0 的旧开关需要管理员执行 `upgrade-builtin`。0.2.0 已登记成品可以继续使用原证明；实际升级使用 `register-processor --previous`。均须传原 `app_revision`、新成品指纹和审批参数。不要把用户的 `policy_revision` 当成交付修订。
+- 更新前停止新收件，完成或由原用户明确取消排队和在途任务，成套备份数据库、原件、运行根和旧成品。不能扩大原授权或在单次、短驻留、测试模式之间静默转换。按宿主更新约定切换程序，重新核对实际授权、补充依赖与历史记录。安装、登记、许可不是一个跨系统事务。结果不明先停止并对账，不自动重放或覆盖。
+- 卸载、重装、清除私有数据分别确认影响范围。不直接修改数据库或复用旧凭据，不因卸载处分 Core 原件和记录。不得将新登记库交给不理解新字段的旧版 Core。需要回退时先保全后续写入，再使用经过演练的匹配备份。
 
-- **升级**：停止新写入，等队列和正在执行的任务结束，备份并核对恢复路径。检查新包版本、服务兼容、声明和私有数据兼容性，重新暂存，按宿主升级流程切换。连续升级使用 `register-processor --previous <当前 app_revision>`；不能用用户策略修订替代。重新导出并审阅依赖。新增输入范围必须另获用户确认，不能借升级自动扩权。
-- **停用**：区分用户停用与宿主停用。用户停用会取消其排队及在途资格，不删除历史记录；宿主停用影响运行状态及依赖者，不代表删除用户数据。
-- **撤下与卸载**：先告知所有受影响账号并获得确认。Ear 目录撤下与 Tenon 卸载是不同操作；先明确旧队列、权限和私有文件的处理策略。不能按一个模块的意愿删除同包其他模块的状态。重装使用新身份，不继承旧授权。
-- **失败**：这些步骤不是跨系统原子事务。一旦失败，停下并核对实际程序、安装 ID、交付修订、授权、依赖和任务状态。不重放未知结果，不强制覆盖。回退只使用相互匹配且已验证可恢复的一套备份，保护更新后产生的资料。
+## 发布物边界
 
-参考：[Tenon 安装管理](https://github.com/Echo-As-Record/tenon-host/blob/2a120cbbf22b080ad6cc1746eb320067976c1a5d/docs/architecture/management.md) · [Ear 静态登记](https://github.com/Echo-As-Record/Echo-As-Record/blob/50c512331008dc32a4de8eb1884d4ed712d1e2b5/docs/development/processor-registration.md)。
+只把受审源码及许可材料作为公共内容。运行包内的程序路径、`peer.json`、`decoder.json` 和证明文件属于本机私有材料；不上传 CI 制品。模型、硬件启动器、识别引擎与系统依赖均由部署者另行取得授权。再分发 SDK 或受限解码器时请保留对应的许可证、源归档和重建说明，详见 [NOTICE](../NOTICE)。

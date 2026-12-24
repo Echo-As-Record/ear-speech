@@ -1,21 +1,19 @@
 manifest_version = 1
 
-# 交付时换成自己的 namespace 和包名。包版本与模块版本是两个独立的 SemVer。
 [package]
-namespace = "example"
-id = "text_count"
-version = "0.1.0"
+namespace = "demo"
+id = "speech"
+version = "0.3.0"
 
 [[modules]]
 id = "main"
-name = "文本字符统计"
-version = "0.1.0"
+name = "语音转写（短录音）"
+version = "0.3.0"
 protocol = "1.0"
-command = ["./main.py"]
+command = ["./run"]
 
-# 给 Core 调用的服务。改名时同步修改下面 processor.service。
 [modules.provides]
-"example.count" = ["1.0"]
+"demo.speech" = ["2.0"]
 
 [[modules.requires]]
 service = "ear.task_context"
@@ -27,9 +25,31 @@ version = 1
 role = "processor"
 
 [modules.extensions.ear.processor]
-service = "example.count"
-version = "1.0"
+service = "demo.speech"
+version = "2.0"
 task_protocol = "1.0"
-# 同组条件同时成立。只有 format=null 才是 unformatted。
-inputs = [{ type = "text_note", unformatted = true, media_types = ["text/plain"] }]
-outputs = [{ type = "character_count", evidence = "computed" }]
+proof_binding = "package-v1"
+context_fields = ["device_capture"]
+inputs = [
+    { type = "audio", unformatted = true, media_types = ["audio/mp4", "audio/wav"] },
+]
+outputs = [
+    { type = "speech", format = "demo.speech.v1", evidence = "inferred" },
+]
+
+[[modules.extensions.ear.processor.formats]]
+name = "demo.speech.v1"
+template = "{text}"
+
+[modules.extensions.ear.processor.formats.definition]
+type = "object"
+required = ["text", "speaker", "model", "window", "first_frame", "after_frame"]
+additionalProperties = false
+
+[modules.extensions.ear.processor.formats.definition.properties]
+text = { type = "string", minLength = 1, maxLength = 16384 }
+speaker = { type = "string", minLength = 2, maxLength = 5 }
+model = { type = "string", enum = ["moss-e8681d68-bf16-asr-v1", "synthetic-protocol-only"] }
+window = { type = "integer", minimum = 0, maximum = 1 }
+first_frame = { type = "integer", minimum = 0, maximum = 959999 }
+after_frame = { type = "integer", minimum = 1, maximum = 960000 }
