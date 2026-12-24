@@ -1,60 +1,87 @@
-# Ear Package 开发模板
+# Ear Speech · 短录音转写处理器
 
-从一个能运行的 **Processor** 开始。示例接收一份 UTF-8 短文本，输出字符数。开发者交给管理员的运行目录只有两个文件：
+一个 [Ear Package](https://github.com/Echo-As-Record/ear-package-template)，输入是一份录音，输出是零至多条可追溯的 `speech` 记录。**开发和测试不需要模型或真实录音；实际转写需要管理员另行提供受信的识别程序与模型环境。** 本仓库不提供一键部署、权重或远程推理服务。
 
-```text
-dist/
-├── package.toml    # 给 Tenon 和 Ear 读取的静态声明
-└── main.py         # 可执行入口，示例仅使用 Python 标准库
-```
+| 项目 | 约定 |
+|---|---|
+| Package / Module | `demo.speech` / `demo.speech.main`，保留历史安装身份 |
+| 入口与清单 | [tenon_speech.py](tenon_speech.py) · [package.toml](package.toml) |
+| 支持范围 | 单音轨 AAC-LC M4A/MP4 或 PCM16 WAV，16–48 kHz、单/双声道，1–60 秒，最大 128 MiB 且不超过实例上限 |
+| 服务与记录 | 提供 `demo.speech` 2.0，消费 `ear.task_context` 1.0；格式 `demo.speech.v1`，证据 `inferred` |
+| 验证基线 | [Ear 0.8.0](https://github.com/Echo-As-Record/Echo-As-Record/commit/64030498ccd6a8def6e8f7b94e78ba448bae4f54) · [Tenon Host 与 SDK](https://github.com/Echo-As-Record/tenon-host/commit/2a120cbbf22b080ad6cc1746eb320067976c1a5d) |
 
-**协议是规范，SDK 是工具，模板是示例。** 不需要 Ear SDK 或 Tenon SDK，不用导入 Core 源码，也不要求沿用 Python、目录结构或构建工具。换成 Rust、Go 或 C++ 程序时，把清单中的 `command` 改成包内入口，并实现相同的协议。
+## 先运行独立测试
 
-## 五分钟上手
-
-1. 在 GitHub 点击 **Use this template → Create a new repository**，只复制默认分支即可。克隆你自己的仓库，在仓库根运行以下命令。需要 Linux、Python 3.11+ 和 GNU `env`，不需要联网、Docker、宿主或数据库。
-2. 测试通过后，构建到一个**尚不存在**的目录：
+Linux、非 root、Python 3.14、uv 0.13.6、可执行的临时目录。初次同步需要访问公开 SDK 依赖。无需克隆 Ear、安装数据库或准备模型。
 
 ```sh
-python3 -ISB -m unittest discover -s tests -v
-python3 -ISB tools/pack.py dist
+uv sync --locked --no-dev
+uv run --no-sync python -B -m unittest -v
 ```
 
-3. 打开 [main.py](main.py) 顶部的 `process()`。输入 `你好，Ear`（无换行）应得到 `字符数：6`。这里计 Unicode 码点，空格、换行也计数，不按 UTF-8 字节数或视觉字符计数。脚本是宿主进程入口，**不是** `echo ... | ./main.py` 这样的文本过滤器。
-4. 阅读 [package.toml](package.toml)，先替换 `example` 命名空间、包名、模块名和服务名。同步调整 `inputs`、`outputs`、业务函数及测试，重新构建到新目录。**不要直接把整份 Git 仓库交给宿主**。
+[完整测试与 CI](docs/testing.md) · [构建、审批与升级](docs/delivery.md) · [来源和许可](NOTICE) · [Apache-2.0](LICENSE)
 
-有可信 Tenon 二进制时，可在独立目录检查作者包，不会启动模块：
+
+**独立处理器，不是已有实例上的服务。** `demo.speech.main` 0.3.0 提供 `demo.speech` 2.0，反向调用 `ear.task_context` 1.0。首次登记按账号默认关闭，校验和解码是转写的内部步骤，不单独登记。转写从本次获准的原始数据重新解码，不复用其他处理器的授权、不读取可编辑的分段记录、没有声纹比对或环境音识别。模块身份、输入范围和 `demo.speech.v1` 记录格式不变。
+
+## 独立装配与审批
+
+本仓库是独立的 Python 3.14 工程。只需要 [Tenon SDK](pyproject.toml) 及[锁文件](uv.lock)，不导入 Ear、不依赖 Core 的 Python 环境。以下示例从**受信源码目录**执行，输出目录必须不存在。`BIN` 是已核准的受限 FFmpeg/FFprobe 目录，`PEER` 是可信本地识别入口，均为绝对路径。构建会检查入口摘要并运行解码器的协议自检，不会启动识别进程。`--fixture` 仅用于明确标记的合成测试替身，不得用于真实识别。
 
 ```sh
-tenon --root "$(mktemp -d)" inspect "$PWD/dist"
+uv sync --locked --no-dev
+uv run --no-sync python -B -m unittest -v test_package
+uv run --no-sync python -B build_package.py build /private/source "$BIN" "$PEER"
+uv run --no-sync python -B build_package.py check /private/source
 ```
 
-要看真实运行结果，按[本机联调](docs/testing.md)用临时 PostgreSQL、Ear Core 和 Tenon 跑完整流程。模块只处理本次获准的一份原件；不会扫描目录、请求用户令牌或连接数据库。
+[构建工具](build_package.py)输出未签发私有证明的包，包含运行入口、SDK 与许可证、模块实现、清单和固定配置。它依赖装配时的本地解释器及包外受信入口。请保护路径和配置，禁止将输出提交到仓库。管理员须核对来源、程序及自检结果并独立记录批准的指纹。夹具或短驻留构建会同步设置真实显示名和最小上下文字段。
 
-## 该读哪一页？
+在管理员独立的 Core 环境运行 `app_deploy.py stage-processor /private/source /private/staged`。随后回到**受信模块源码**运行 `uv run --no-sync python -B build_package.py check /private/staged --staged`，核对名称及输出的 64 位指纹与原审批一致。自检只读文件和外部程序摘要，不执行被检查包；切勿把待检查包本身当作检查程序。Core 与 Tenon 使用同一份暂存成品。新安装、旧版切换和回退见[交付说明](docs/delivery.md)。
 
-| 我想做什么 | 入口 |
-|---|---|
-| 理解 Package、Module、Service、身份与版本 | [清单与架构](docs/package.md) |
-| 从一份原件生成零到多条记录 | [Processor 时序与错误处理](docs/processor.md) |
-| 采集原始数据，或开发跨记录应用 | [Collector 与 App 的边界](docs/roles.md) |
-| 独立测试、模拟失败和跑真实宿主 | [验收与排错](docs/testing.md) |
-| 审阅、暂存、安装、授权、升级和卸载 | [交付手册](docs/delivery.md) |
+## 数据与时间
 
-模板的单位是 **Package**。Tenon 允许一个包内含多个模块；当前验证的 Ear 开发版只登记单模块处理器包或单模块应用包。本仓库只提供一个可执行 Processor，不假装其他角色都已接通。
+1. [Core 任务协议](https://github.com/Echo-As-Record/Echo-As-Record/blob/64030498ccd6a8def6e8f7b94e78ba448bae4f54/docs/development/task-context.md) 使用持久任务、一次性窗口和有界续租。[转写模块](tenon_speech.py) 只处理 `type=audio`、`format=null`、`audio/wav` 或 `audio/mp4`，要求有有效结束时间。完整输入最多 128 MiB 且不超过实例限额；声明时长超过 60.2 秒直接拒绝，归一化后须为 1–60 秒，绝不截取前缀。只有手机或桌面采集（`device_capture=true`）的 MP4 允许 200 毫秒时差，其他情况为 1 毫秒；模块不接收具体设备身份。解码器的长音频回归不代表转写支持长录音。
+2. 模块通过 `accept` 交换票据和交付证明，从 1 MiB 顺序窗口接收原件，调用 `verify` 核对实际字节数和摘要后才能[解码](audio_decoder.py)为 16 kHz 单声道 PCM16。解码前、进入识别前、交付每个窗口前均调用 `check` 复核任务。模块核对实际帧数、时差和窗口顺序，最多两窗、每窗 30 秒，临时保留的 PCM 合计最多 1,920,000 字节。`voiced` 在内部只表示 PCM **不是全零**，不是语音活动检测。全零窗跳过模型；非全零窗必须有非空完整结果，返回空或 partial 时整批失败。模型可能漏词、漏句或误判边界，协议完整不保证内容正确。
+3. [识别对端](speech_peer.py) 由管理员提供可信的独立可执行入口。默认每次尝试独立启动进程，两窗共享当次加载，结束时必须退出。下文的显式短驻留模式另设批次结束确认，不能跨账号复用。启动和每窗各限 60 秒，正常退出 8 秒。模块对读取、解码阶段设 45 秒停滞上限，模型阶段为 75 秒；只有读取原件窗口、核对摘要、获准开始识别和有序窗口准入才算新进展，心跳和例行轮询不延长时限。执行中仍复核许可与租约，失效时终止本地子进程；已获准交付的字节不能撤回。
+4. [记录契约](speech_contract.py) 按原件 16 kHz 帧坐标换算开始和结束 UTC 时间。`data.window` 从零开始，`first_frame` 含、`after_frame` 不含，`speaker` 只在同一批次的**同一窗口内**有意义；不同窗口的 `S01` 不能用来认定同一个人。允许真实重叠发言，拒绝逆序、重复边界及同说话人重复条目。`model` 是模型实施标记，不是生产者模块版本。转写为 `type=speech`、`format=demo.speech.v1`、`evidence=inferred`，用户修改后按现行协议标为 `user_stated`。
+5. 最多 100 条、候选 JSON 合计 256 KiB，每条正文最多 16,384 字符且不超过 64 KiB。模块逐窗校验，提交前按原件时钟和模型重建整批候选并核对窗口覆盖。Core 按清单和任务授权复核，将来源与全部记录在一个事务中提交。缺窗、部分回复、超限、批次确认前对端异常退出都不能发布前面已成功的片段。不自动补扫、不自动重放、不静默切换模型。
 
-## 验证基线
+## 单次识别子进程契约
 
-| 组件 | 采用的契约 |
-|---|---|
-| [Tenon Host](https://github.com/Echo-As-Record/tenon-host/tree/2a120cbbf22b080ad6cc1746eb320067976c1a5d) | 清单 1、进程协议 1.0 |
-| [Ear Core 0.7.0](https://github.com/Echo-As-Record/Echo-As-Record/tree/50c512331008dc32a4de8eb1884d4ed712d1e2b5) | HTTP `dev0-1`，`ear.task_context` 1.1 兼容示例要求的 1.0 |
-| 本示例 | `example.text_count.main` 提供 `example.count` 1.0，单次提交，最多 128 KiB |
+仅受信任的本地标准流适配。启动仅传可执行路径，工作目录为 Tenon 实例私有运行目录，清空环境、关闭额外 FD、丢弃诊断输出。入口必须运行单进程或以 `exec` 替换自身，不得遗留子进程、访问网络、持久化 PCM 或自选原件。工具摘要在装配、启动和调用前核对。部署者负责模型、传递依赖、身份、算力、文件和网络隔离；这不是恶意代码沙箱。不能把拥有凭据的脚本当作普通处理器分发。
 
-以上是固定的开发期互操作基线，不是永久兼容承诺。当前模块是受信本机进程，Tenon 的服务许可**不是文件系统沙箱**。仅用合成材料试验，不要在真实实例上运行教学包。管理员签发的凭据不属于作者包，不能提交、公开分发或写入日志。
+- 先输出一行 UTF-8 JSON，含 `ready=true` 和已登记的 `model`。每次请求是一行 `index`、`frames` 的 JSON，紧随恰好 `2 × frames` 字节单声道有符号小端 PCM16，采样率 16 kHz。`index` 是实际发给识别进程的请求序号，跳过全零窗不占号。没有用户名、文件名、绝对时间、数据库凭据或用户令牌。
+- 每次回复一行 JSON，`index` 必须对应，`status=complete` 且 `segments` 为非空数组。每项严格含 `first_frame`、`after_frame`（相对此窗）、`speaker` 和 `text`。可有模型计时等顶层诊断，不进入记录。单行上限 256 KiB。客户端关闭输入后不得有额外输出且须正常退出。
+- [MOSS 入口参考](moss_worker.py) 在**独立、已核对来源的受限环境**里复用了 [昇腾引擎](https://github.com/Echo-As-Record/Echo-As-Record/blob/26563fb584af16a3d98e507a71804cced6a80e8c/modules/preprocessing/recording/runtime/ascend_engine.py#L219-L257) 和 [MOSS 生成与解析](https://github.com/Echo-As-Record/Echo-As-Record/blob/26563fb584af16a3d98e507a71804cced6a80e8c/modules/preprocessing/recording/runtime/recognize.py#L350-L395)，不调用会同时准备声纹模型的旧组合入口。它不是可直接在普通开发机运行的通用命令。需要匹配版本的 `ascend` 限权启动器、`platform_support`（旧版 `ascend_worker` 的包选择函数）、固定快照与匹配的宿主环境；不得替换线上脚本。未随仓库交付模型、受限启动器或硬件权限。
 
-## 维护与许可
+## 可选的同授权短驻留（本地候选）
 
-模板本身以 `main` 为可用起点，`dev` 用于开发；建议小步提交、先审阅再合并。派生仓库不会自动接收模板的后续修订。自动化检查见 [Package checks](.github/workflows/check.yml)。
+默认一批一进程。仅在已单独审查入口、模型、隔离和资源策略的测试环境，可在**装配时**追加 `--resident`，不会因用户请求或环境变量开启。新模式需要新交付和人工登记；不覆盖原安装，不继承其他模块开关。[登记检查](delivery.py)和模块启动时核对成品；[执行证明](delivery.py)绑定管理员批准的整包指纹，其中包含入口文件摘要、模式、模型标记、代码和配置。通用上下文只接收派生后的证明，不传识别参数。每批重验入口。错配时不降级到其他模式、模型或机器。
 
-采用 [Apache License 2.0](LICENSE)。再分发本示例或其修改版时须按许可证保留相应声明，随分发材料提供许可证副本并注明修改。上面的双文件示意只描述运行所需文件，不替代许可义务。
+- [Core 任务协议](https://github.com/Echo-As-Record/Echo-As-Record/blob/64030498ccd6a8def6e8f7b94e78ba448bae4f54/docs/development/task-context.md) 在 `accept` 核对当前任务和执行证明后，按[清单](package.toml)静态请求向处理器发放进程内可比较的 `scope`。只有短驻留模式会收到它；它由 Core 本次运行、领取账号、授权修订、安装、交付、Tenon 绑定和实例共同决定，不充当读取权限。每个任务仍重新核验来源、逐窗授权和原子提交。模型进程既收不到 `scope`，也不知道账号、原件名、绝对时间或 Bearer。
+- [SpeechSlot](speech_peer.py) 只保留一个受锁保护的进程，串行使用。新分区在交付 PCM 前必须先回收旧进程。成功后空闲最多 30 秒、每进程最多 16 批、每批至多两窗；没有批次间全局池或持久化队列。执行中撤权仍由 Core 复核、任务监控取消；空闲时没有任务可回调，不做授权轮询，权重可能保留至超时，但撤权再启用后新修订不会复用旧进程。
+- 对端须先声明 `protocol=resident-v1`。每个非全零窗的原始头部和回复多一个本批随机 `batch`（32 位小写十六进制），实际送入引擎的 `index` 每批从零开始。单行请求头最多 128 字节。识别结果校验通过后另发 `finish`（批次值）、`count`（已交付窗数，允许全零批为零）和新随机 `seal`。收到只含匹配 `released`、`seal` 的一行后才可返回候选；结束确认不是入库回执。最后一批仍需确认 EOF 和正常退出。对端在确认后退出不撤销已收批次；下一批可以重新启动。启动失败、超时、部分输出、旧批次应答或结束确认异常会销毁进程，当前任务不重发。
+- 参考 MOSS 入口把单窗推理放在独立栈帧，回复后释放 PCM、模型输出与片段的业务引用，不复用对话历史。**结束确认不证明硬件显存擦除**，也不能约束恶意程序。受限启动器仍需为每个进程提供干净工作目录、父进程死亡回收、权限和资源约束。硬件试验仅在临时隔离环境中运行，未启用线上服务。
+
+[专项测试](tests/test_resident.py)在无模型环境验证帧边界、伪造/迟到响应、失效分区、超时、启动失败、额满和闲置回收。[联调](tests/live.py)依次运行单次和短驻留模式，以真实 Tenon 和两个独立合成账号核对进程号、授权、失败与停机；测试替身的启动次数只能证明控制路径，不能替代真实硬件时延、内存或语音质量验收。硬件对照另见下节。
+
+## G3.3 中文合成语音硬件对照
+
+以下为[迁移前的历史实验记录](https://github.com/Echo-As-Record/Echo-As-Record/blob/64030498ccd6a8def6e8f7b94e78ba448bae4f54/modules/speech/README.md)，不是本仓库 CI 的结果，本次分仓没有重跑硬件推理。
+
+2026-12-24，Linux ARM64、Ascend 910B3、CANN 9.0.0、PyTorch / torch_npu 2.10、MOSS-Transcribe-Diarize `e8681d68` BF16。使用 eSpeak NG 1.52.0 的 `cmn` 和 `cmn+f3` 两种合成声线。直接把同一组 16 kHz 单声道 PCM16 送入 [SpeechSlot](speech_peer.py)，通过受限启动器运行 [MOSS 入口](moss_worker.py)。授权回调和两个隔离标识由实验驱动提供，没有使用真实账号。硬件试验与上面的双账号 Tenon 联调是两项不同的验证。
+
+| 样本 | 音频秒数 | 单次模式耗时（秒） | 短驻留耗时（秒） | 字符编辑距离 / 原稿字符数 |
+|---|---:|---:|---:|---:|
+| 日常安排 | 8.6 | 30.684 | 24.776（冷） | 0 / 24 |
+| 交替发言 | 30.0 | 38.868 | 9.134（热） | 0 / 67 |
+| 数学、数字和英文缩写 | 38.3 | 38.859 | 9.311（热） | 19 / 98 |
+| 重叠说话和跨窗 | 39.0 | 39.908 | 10.029（热） | 9 / 92 |
+| 合计 | 115.9 | 148.319 | 53.250 | 28 / 281 |
+
+**计时范围。** 从调用识别槽到拿到完整候选，包含本次发生的加载、窗口推理、校验和结束确认；单次模式还等待正常退出。不含上传、解码、数据库提交或后续空闲时间。短驻留按表中每份输入的首次调用相加，取同一进程第 1、2、3、5 批；第 4 批是重复的日常样本。合计用时少 64.1%，不是模型计算本身加速。连续四次热调用（第 2–5 批，同一组输入）共 30.647 秒，约 3.78 倍实时。共享卡、固定顺序、小样本，不是生产延迟或吞吐保证。
+
+**识别质量。** 13 批成功，按输入分组，重复推理的文字、标点、说话人标签和帧边界一致。原稿按发言起点、结果按输出顺序拼接，做 NFKC、小写和仅保留字母数字（含汉字）的规范化，逐样本求编辑距离。日常与交替发言规范化后吻合，但有数学同音误判、英文缩写误识别；重叠发言漏掉整句插话，跨窗末句虽未丢字却分成两条记录。`complete` 不能证明内容无遗漏。误差包含合成器影响，不能推断真人普通话准确率或跨窗身份。
+
+**进程边界。** 同一进程连续处理 7 批；切换模拟隔离标识时先回收再启动。另有 1 批主动取消，无候选且未重发；后续不同任务冷启动成功。空闲约 30 秒后进程退出，框架峰值分配 / 预留约 1,890 / 2,140 MiB；整卡占用在退出后延迟回落至试验前水平。不能据此推断长期负载能力或显存已安全擦除。未测长录音转写、真实移动端或生产服务。
