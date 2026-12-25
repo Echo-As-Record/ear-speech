@@ -1,0 +1,94 @@
+{
+  "inputs": [
+    {
+      "type": "audio",
+      "unformatted": true,
+      "media_types": [
+        "audio/mp4",
+        "audio/wav"
+      ]
+    }
+  ],
+  "outputs": [
+    {
+      "type": "ambient",
+      "format": "ear_audio.ambient.v1",
+      "evidence": "inferred"
+    }
+  ],
+  "formats": [
+    {
+      "name": "ear_audio.ambient.v1",
+      "template": "{label}",
+      "definition": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "label",
+          "class_id",
+          "taxonomy",
+          "score",
+          "model_version"
+        ],
+        "properties": {
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "class_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "score": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "taxonomy": {
+            "type": "string",
+            "enum": [
+              "audioset-527"
+            ]
+          },
+          "model_version": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        }
+      }
+    }
+  ],
+  "settings": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "threshold": {
+        "type": "number",
+        "title": "事件检测阈值",
+        "minimum": 0,
+        "maximum": 1,
+        "default": 0.5
+      },
+      "minimum_duration_ms": {
+        "type": "integer",
+        "title": "最短连续事件时长（毫秒）",
+        "minimum": 10,
+        "maximum": 30000,
+        "default": 200
+      },
+      "category_filter": {
+        "type": "string",
+        "title": "保留类别",
+        "enum": [
+          "all",
+          "exclude_speech"
+        ],
+        "default": "all",
+        "description": "保留所有达标类别，或只去掉 Speech，不影响同时段其他事件。"
+      }
+    }
+  }
+}

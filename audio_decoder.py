@@ -306,7 +306,7 @@ async def decode_async(
             decode, tools, spool, media, size, scratch, stop, consume, clock=clock
         )
     )
-    # wait 不向线程任务传播取消。即使宿主关闭和任务撤权同时到达，也先回收
+    # wait 不向线程任务传播取消。即使宿主关闭和绑定失效同时到达，也先回收
     # 子进程并消费线程结果，不能提前关闭仍在使用的匿名输入。
     cancelled = False
     while not job.done():

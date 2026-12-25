@@ -72,7 +72,7 @@ async def receive(reader: asyncio.StreamReader) -> dict[str, Any]:
 
 
 async def _settle[T](task: asyncio.Task[T]) -> bool:
-    # 停机、撤权与超时可以同时到达。不能把取消传播给创建或回收子进程的操作。
+    # 停机、换绑与超时可以同时到达。不能把取消传播给创建或回收子进程的操作。
     cancelled = False
     while not task.done():
         try:
