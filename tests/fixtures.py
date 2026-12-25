@@ -1,16 +1,13 @@
 """只用于测试的有界协议替身，不加载模型、设备或真实音频。"""
 
-import json
-import secrets
 import sys
 from pathlib import Path
 
 from build_package import build
-from delivery import STAMP
-from speech_contract import FIXTURE, RESIDENT
+from speech_contract import FIXTURE
 
 
-def fixture_peer(folder: Path, *, resident: bool = False) -> Path:
+def fixture_peer(folder: Path) -> Path:
     peer = folder / "synthetic-only"
     peer.write_text(
         f"""#!{sys.executable} -IS
@@ -19,18 +16,13 @@ from pathlib import Path
 base=Path({str(folder)!r})
 def event(kind):
     with (base/'events').open('a') as log:print(kind,os.getpid(),file=log)
-resident={resident!r}
 event('boot')
 if (base/'bad-start').exists():sys.exit(2)
-print(json.dumps(dict(ready=True,model={FIXTURE!r},protocol={RESIDENT!r} if resident else None)),flush=True)
+if (base/'slow-start').exists():time.sleep(90)
+print(json.dumps(dict(ready=True,model='other' if (base/'wrong-model').exists() else {FIXTURE!r})),flush=True)
 for line in sys.stdin.buffer:
     msg=json.loads(line)
-    if 'finish' in msg:
-        assert resident and set(msg)==set(('finish','count','seal'))
-        event('release')
-        print(json.dumps(dict(released=msg['finish'],seal='bad' if (base/'bad-ack').exists() else msg['seal'])),flush=True)
-        continue
-    assert set(msg)==(set(('batch','index','frames')) if resident else set(('index','frames')))
+    assert set(msg)==set(('index','frames'))
     i=msg['index'];n=msg['frames']
     if len(sys.stdin.buffer.read(n*2))!=n*2:raise ValueError
     event('window')
@@ -40,8 +32,8 @@ for line in sys.stdin.buffer:
         time.sleep(90)
     partial=i==1 and (base/'partial').exists()
     result=dict(index=i,status='partial' if partial else 'complete',segments=[] if partial else [dict(first_frame=1600,after_frame=n-1600,speaker='S01',text='合成协议测试，不是语音识别结果。')])
-    if resident:result['batch']='old' if (base/'stale').exists() else msg['batch']
     print(json.dumps(result),flush=True)
+if (base/'slow-exit').exists():time.sleep(90)
 """,
         encoding="utf-8",
     )
@@ -57,7 +49,7 @@ def boots(folder: Path) -> list[str]:
     ]
 
 
-def speech_package(root: Path, name: str, *, resident: bool) -> Path:
+def speech_package(root: Path, name: str) -> Path:
     for tool in ("ffmpeg", "ffprobe"):
         binary = root / tool
         binary.write_text(
@@ -65,14 +57,5 @@ def speech_package(root: Path, name: str, *, resident: bool) -> Path:
         )
         binary.chmod(0o700)
     target = root / name
-    digest = build(
-        target,
-        root,
-        fixture_peer(root, resident=resident),
-        resident=resident,
-        fixture=True,
-    )
-    (target / STAMP).write_text(
-        json.dumps({"fingerprint": digest, "proof": secrets.token_hex(32)})
-    )
+    build(target, root, fixture_peer(root), fixture=True)
     return target

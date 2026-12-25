@@ -28,18 +28,15 @@ def build(
     peer: Path,
     *,
     fixture: bool = False,
-    resident: bool = False,
 ) -> str:
-    worker = pin(peer, FIXTURE if fixture else MODEL, resident=resident)
+    worker = pin(peer, FIXTURE if fixture else MODEL)
     tools = Tools(bin_dir / "ffmpeg", bin_dir / "ffprobe")
     pins = tools.pin()
     tools.verify(pins)
-    name, fields = profile(worker)
+    name = profile(worker)
     manifest = (ROOT / "package.toml").read_text(encoding="utf-8")
     manifest = manifest.replace(
         'name = "语音转写（短录音）"', f"name = {json.dumps(name, ensure_ascii=False)}"
-    ).replace(
-        'context_fields = ["device_capture"]', f"context_fields = {json.dumps(fields)}"
     )
     sdk = importlib.metadata.distribution("tenon-module-sdk")
     files = sdk.files or []
@@ -60,7 +57,7 @@ def build(
         f'#!/bin/sh\ncd -- "${{0%/*}}" || exit 1\nexec {shlex.quote(sys.executable)} -B -E -S -u ./tenon_speech.py\n'
     )
     runner.chmod(0o700)
-    return inspect_speech(target, staged=False).fingerprint
+    return inspect_speech(target).name
 
 
 def main() -> None:
@@ -70,15 +67,11 @@ def main() -> None:
     pack.add_argument("output", type=Path)
     pack.add_argument("decoder", type=Path)
     pack.add_argument("peer", type=Path)
-    pack.add_argument("--resident", action="store_true")
     pack.add_argument(
         "--fixture", action="store_true", help="明确标记为合成测试替身，非真实识别"
     )
     check = sub.add_parser("check", allow_abbrev=False)
     check.add_argument("package", type=Path)
-    check.add_argument(
-        "--staged", action="store_true", help="已由管理员暂存并签发私有证明"
-    )
     args = parser.parse_args()
     if args.cmd == "build":
         print(
@@ -87,13 +80,10 @@ def main() -> None:
                 args.decoder,
                 args.peer,
                 fixture=args.fixture,
-                resident=args.resident,
             )
         )
     else:
-        result = inspect_speech(args.package, staged=args.staged)
-        print(result.name, file=sys.stderr)
-        print(result.fingerprint)
+        print(inspect_speech(args.package).name)
 
 
 if __name__ == "__main__":
