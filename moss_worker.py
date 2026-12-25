@@ -1,7 +1,7 @@
 """Single-tenant MOSS peer for a separately validated Ascend sandbox (Python 3.12+).
 
 Run as the entry script *inside a dedicated test bundle* under the legacy restricted
-launcher. Not installed by tenon_packages. The launcher supplies the pinned engine,
+launcher. Not installed by build_package. The launcher supplies the pinned engine,
 packages, model snapshot and isolated environment. Never change a deployed worker.
 """
 
@@ -10,7 +10,6 @@ from __future__ import annotations
 import importlib
 import json
 import os
-import re
 import sys
 import time
 from datetime import UTC, datetime, timedelta
@@ -55,7 +54,6 @@ def serve(output: BinaryIO) -> None:
         output,
         {
             "ready": True,
-            "protocol": "resident-v1",
             "model": MODEL,
             "device": npu.get_device_name(0),
             "load_ms": round(1000 * (time.monotonic() - started)),
@@ -72,16 +70,10 @@ def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def handle(source: BinaryIO, output: BinaryIO, model: Any, rr: Any) -> None:
-    # One-shot and resident peers share the model only, never the per-window frame.
-    batch: str | None = None
-    resident: bool | None = None
     index = 0
-    completed = 0
-    while completed < 16:
+    while True:
         header = source.readline(129)
         if not header:
-            if batch is not None:
-                raise EOFError
             return
         if not header.endswith(b"\n") or len(header) > 128:
             raise ValueError
@@ -91,43 +83,14 @@ def handle(source: BinaryIO, output: BinaryIO, model: Any, rr: Any) -> None:
         if type(decoded) is not dict:
             raise TypeError("invalid header")
         req = cast(dict[str, Any], decoded)
-        if resident is None:
-            resident = "batch" in req or "finish" in req
-        if resident:
-            token = req.get("batch", req.get("finish"))
-            if not isinstance(token, str) or not re.fullmatch("[a-f0-9]{32}", token):
-                raise ValueError
-            if batch is None:
-                batch = token
-            if batch != token:
-                raise ValueError
-            if "finish" in req:
-                seal = req.get("seal")
-                if (
-                    set(req) != {"finish", "count", "seal"}
-                    or type(req["count"]) is not int
-                    or req["count"] != index
-                    or not isinstance(seal, str)
-                    or not re.fullmatch("[a-f0-9]{32}", seal)
-                ):
-                    raise ValueError
-                # infer() has returned and its locals are gone before the ack.
-                emit(output, {"released": batch, "seal": seal})
-                batch = None
-                index = 0
-                completed += 1
-                continue
         if (
-            set(req)
-            != ({"batch", "index", "frames"} if resident else {"index", "frames"})
+            set(req) != {"index", "frames"}
             or type(req["index"]) is not int
             or req["index"] != index
             or index >= 2
         ):
             raise ValueError
         result = infer(source, req, index, model, rr)
-        if batch is not None:
-            result["batch"] = batch
         emit(output, result)
         if result["status"] != "complete":
             return

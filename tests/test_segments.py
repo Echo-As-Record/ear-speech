@@ -3,6 +3,7 @@
 import asyncio
 import io
 import json
+import subprocess
 import sys
 import time
 from datetime import timedelta
@@ -13,6 +14,7 @@ from unittest import IsolatedAsyncioTestCase, TestCase
 
 from tenon_sdk import Frame
 
+import audio_child
 from audio_container import aac_track, mp4_boxes, wav_track
 from audio_decoder import InvalidAudio, Tools, decode, decode_async
 from audio_layout import (
@@ -167,6 +169,45 @@ sys.stdout.buffer.write(bytes(32000))""")
             ),
             RATE,
         )
+
+    def test_launcher_limit_failure_has_a_private_exit_code(self) -> None:
+        # 只在一次性解释器内注入系统调用失败，避免改变测试进程的硬限制。
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-IBS",
+                "-c",
+                """
+import os, resource, runpy, sys
+def deny(*args):
+    raise OSError('private failure')
+resource.setrlimit = deny
+os.execve = lambda *args: os._exit(9)
+runpy.run_path(sys.argv[1], run_name='__main__')
+""",
+                audio_child.__file__,
+            ],
+            env={},
+            capture_output=True,
+            check=False,
+            timeout=5,
+        )
+        self.assertEqual(result.returncode, audio_child.LAUNCH_FAILED)
+        self.assertEqual((result.stdout, result.stderr), (b"", b""))
+
+    def test_exec_failure_is_not_invalid_audio(self) -> None:
+        self.tools.ffmpeg.write_bytes(b"not an executable")
+        self.tools.ffmpeg.chmod(0o700)
+        with self.assertRaisesRegex(RuntimeError, "decoder launch failed"):
+            decode(
+                self.tools,
+                self.input,
+                "audio/wav",
+                self.size,
+                self.base,
+                Event(),
+                lambda _: self.fail(),
+            )
 
     def test_reject_short_overrun_and_late_nonzero_exit(self) -> None:
         for n, exit_code in ((31998, 0), (32001, 0), (32000, 2)):

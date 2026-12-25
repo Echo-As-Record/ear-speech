@@ -17,17 +17,18 @@ from tenon_sdk import Frame, ServiceError, Session
 import tenon_speech
 from audio_decoder import Segment, Tools
 from audio_layout import MAX_INPUT, RATE, STEP, duration, ranges
-from delivery import STAMP, inspect_speech
+from delivery import inspect_speech
 from speech_contract import (
     FIXTURE,
     FORMAT,
     MAX_FRAMES,
     MODEL,
     candidate,
+    describe,
     schema,
     validate,
 )
-from speech_peer import Admit, SpeechSlot, pin, receive, transcribe
+from speech_peer import Admit, pin, receive, transcribe
 from tests.fixtures import fixture_peer, speech_package
 
 START = datetime(2026, 12, 23, 23, 59, 45, 123456, tzinfo=UTC)
@@ -45,25 +46,25 @@ def row(index: int = 0) -> Frame:
 
 
 class ContractTests(TestCase):
-    def test_sdk_and_license_required_even_without_a_stamp(self) -> None:
+    def test_sdk_and_license_required(self) -> None:
         import shutil
 
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            package = speech_package(root, "fixture", resident=False)
+            package = speech_package(root, "fixture")
             for missing in ("TENON-LICENSE", "tenon_sdk.py"):
                 partial = root / (missing + "-missing")
                 shutil.copytree(
-                    package, partial, ignore=shutil.ignore_patterns(missing, STAMP)
+                    package, partial, ignore=shutil.ignore_patterns(missing)
                 )
                 with (
                     self.subTest(missing=missing),
                     self.assertRaisesRegex(ValueError, "layout"),
                 ):
-                    inspect_speech(partial, staged=False)
+                    inspect_speech(partial)
             sdk = package / "tenon_sdk.py"
-            sdk.write_bytes(sdk.read_bytes() + b"\n# changed\n")
-            with self.assertRaisesRegex(ValueError, "delivery"):
+            sdk.write_bytes(b"")
+            with self.assertRaisesRegex(ValueError, "entry"):
                 inspect_speech(package)
 
     def test_manifest_matches_contract(self) -> None:
@@ -75,7 +76,16 @@ class ContractTests(TestCase):
             (manifest["package"]["namespace"], manifest["package"]["id"], module["id"]),
             ("demo", "speech", "main"),
         )
-        spec = module["extensions"]["ear"]["processor"]
+        self.assertEqual(manifest["package"]["version"], "0.4.0")
+        self.assertEqual(module["version"], "0.4.0")
+        self.assertEqual(module["provides"], {"ear.processor": ["1.0"]})
+        self.assertEqual(
+            module["requires"],
+            [{"service": "ear.task_context", "version": "2.0", "optional": False}],
+        )
+        self.assertNotIn("extensions", module)
+        spec = describe()
+        self.assertEqual(set(spec), {"inputs", "outputs", "formats"})
         self.assertEqual(
             spec["outputs"],
             [{"type": "speech", "format": FORMAT, "evidence": "inferred"}],
@@ -94,31 +104,23 @@ class ContractTests(TestCase):
                 }
             ],
         )
-        self.assertEqual(spec["proof_binding"], "package-v1")
 
     def test_frozen_peer_decoder_and_private_names(self) -> None:
         with TemporaryDirectory() as tmp:
-            for resident in (False, True):
-                pkg = speech_package(
-                    Path(tmp), "resident" if resident else "cold", resident=resident
-                )
-                title = "测试替身（非识别）" + (" · 同账号短时复用" if resident else "")
-                checked = inspect_speech(pkg)
-                self.assertEqual(checked.name, title)
-                proof, peer, pins = checked.proof, checked.peer, checked.decoder
-                self.assertEqual(proof, json.loads((pkg / STAMP).read_bytes())["proof"])
-                self.assertEqual(peer["model"], FIXTURE)
-                self.assertEqual("mode" in peer, resident)
-                for filename, value in (
-                    ("peer.json", peer | {"model": "other"}),
-                    ("decoder.json", pins | {"ffmpeg": "bad"}),
-                ):
-                    config = pkg / filename
-                    frozen = config.read_bytes()
-                    config.write_text(json.dumps(value))
-                    with self.assertRaises(ValueError):
-                        inspect_speech(pkg)
-                    config.write_bytes(frozen)
+            pkg = speech_package(Path(tmp), "fixture")
+            checked = inspect_speech(pkg)
+            self.assertEqual(checked.name, "测试替身（非识别）")
+            self.assertEqual(checked.peer["model"], FIXTURE)
+            for filename, value in (
+                ("peer.json", checked.peer | {"model": "other"}),
+                ("decoder.json", checked.decoder | {"ffmpeg": "bad"}),
+            ):
+                config = pkg / filename
+                frozen = config.read_bytes()
+                config.write_text(json.dumps(value))
+                with self.assertRaises(ValueError):
+                    inspect_speech(pkg)
+                config.write_bytes(frozen)
 
     def test_window_local_speaker_and_absolute_clock(self) -> None:
         first, second = row(), row(1)
@@ -199,17 +201,19 @@ class TaskTests(IsolatedAsyncioTestCase):
         self.calls: list[tuple[str, Frame]] = []
         self.deny = 0
         self.verified: Frame = {"verified": True}
+        self.lose_reply = False
+        self.tools = MagicMock(spec=Tools)
+        self.tools.pin.return_value = {"ffmpeg": "test"}
         self.worker = tenon_speech.SpeechWorker(
-            self.link, MagicMock(spec=Tools), "f" * 64, self.peer
+            self.link, self.tools, self.peer, {"ffmpeg": "test"}
         )
-        self.addAsyncCleanup(self.worker.shutdown)
+        self.addAsyncCleanup(self.worker.cancel_job)
         self.ctx: Frame = {
             "handle": "h",
             "type": "audio",
             "format": None,
             "media_type": "audio/mp4",
-            "device_capture": True,
-            "scope": "1" * 64,
+            "timezone": None,
             "file_size_bytes": 1,
             "started_at": START.isoformat(),
             "ended_at": (START + duration(SIZE)).isoformat(),
@@ -240,6 +244,8 @@ class TaskTests(IsolatedAsyncioTestCase):
     ) -> Frame:
         self.assertEqual(binding, "binding")
         self.calls.append((method, args))
+        if self.lose_reply and method in ("complete", "reject", "fail"):
+            raise TimeoutError
         if method == "accept":
             self.assertEqual(parent, 7)
             return self.ctx
@@ -261,23 +267,57 @@ class TaskTests(IsolatedAsyncioTestCase):
         self.assertEqual(self.calls[-1], ("fail", {"handle": "h", "reason": reason}))
         self.assertNotIn("complete", [name for name, _ in self.calls])
 
+    async def rejected(self, reason: str) -> None:
+        self.calls.clear()
+        await self.worker.run("binding", self.ctx)
+        method, args = self.calls[-1]
+        self.assertEqual(method, "reject")
+        self.assertEqual(set(args), {"reason", "message", "handle"})
+        self.assertEqual((args["reason"], args["handle"]), (reason, "h"))
+        self.assertEqual(args["message"], tenon_speech.REJECTIONS[reason])
+        self.assertFalse(
+            {"complete", "fail"}.intersection(name for name, _ in self.calls)
+        )
+
+    async def test_describe_only_accepts_core_without_task_arguments(self) -> None:
+        params: Frame = {
+            "service": "ear.processor",
+            "version": "1.0",
+            "method": "describe",
+            "arguments": {},
+            "caller": {"module": "ear.core.main", "instance": "i"},
+        }
+        self.assertEqual(await self.worker.invoke(3, params), describe())
+        self.link.select.assert_called_with("ear.task_context", "ear.core.main", "2.0")
+        for wrong in (
+            {"caller": {"module": "other.core.main", "instance": "i"}},
+            {"arguments": {"ticket": "x"}},
+            {"service": "demo.speech"},
+            {"version": "2.0"},
+            {"method": "start"},
+        ):
+            with self.assertRaises(ServiceError):
+                await self.worker.invoke(3, params | wrong)
+        self.link.call.assert_not_awaited()
+        self.assertIsNone(self.worker.job)
+
     async def test_start_verify_and_checks_for_decode_recognition_and_each_window(
         self,
     ) -> None:
         params: Frame = {
-            "service": "demo.speech",
-            "version": "2.0",
+            "service": "ear.processor",
+            "version": "1.0",
             "method": "start",
             "caller": {"module": "ear.core.main", "instance": "core"},
             "arguments": {"ticket": "t"},
         }
         for extra in (
-            {"version": "1.0"},
+            {"version": "2.0"},
             {"arguments": {"ticket": "t", "model": MODEL}},
         ):
             with self.assertRaises(ServiceError):
-                await self.worker.start(7, params | extra)
-        self.assertEqual(await self.worker.start(7, params), {"accepted": True})
+                await self.worker.invoke(7, params | extra)
+        self.assertEqual(await self.worker.invoke(7, params), {"accepted": True})
         assert self.worker.job
         await self.worker.job
         self.assertEqual(
@@ -293,12 +333,121 @@ class TaskTests(IsolatedAsyncioTestCase):
                 "complete",
             ],
         )
-        self.assertEqual(self.calls[0][1], {"ticket": "t", "proof": "f" * 64})
+        self.assertEqual(self.calls[0][1], {"ticket": "t"})
         receipt = {"handle": "h", "size": 1, "sha256": hashlib.sha256(b"x").hexdigest()}
         self.assertEqual(self.calls[2][1], receipt)
         result = self.calls[-1][1]
         self.assertEqual(result, receipt | {"records": result["records"]})
         validate(result["records"], START, FIXTURE, SIZE, [True, True])
+
+    def outcomes(self) -> list[str]:
+        return [
+            method
+            for method, _ in self.calls
+            if method in ("complete", "reject", "fail")
+        ]
+
+    async def test_lost_reply_never_sends_a_second_outcome(self) -> None:
+        self.lose_reply = True
+        await self.worker.run("binding", self.ctx)
+        self.assertEqual(self.outcomes(), ["complete"])
+        with patch.dict(self.ctx, ended_at=None):
+            await self.rejected("invalid-input")
+        self.assertEqual(self.outcomes(), ["reject"])
+        self.decode.side_effect = RuntimeError("decoder launch failed")
+        await self.fails("processor-failed")
+        self.assertEqual(self.outcomes(), ["fail"])
+
+    async def test_monitor_error_at_completion_cannot_publish_another_outcome(
+        self,
+    ) -> None:
+        computing, checking, stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def finish(*_args: object) -> list[Frame]:
+            computing.set()
+            await checking.wait()
+            return []
+
+        async def overlap(_binding: str, _auth: Frame) -> None:
+            if computing.is_set():
+                checking.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    stopped.set()
+                    raise ServiceError("interrupted") from None
+
+        self.lose_reply = True
+        with (
+            patch.object(self.worker, "check", side_effect=overlap),
+            patch.object(self.worker, "candidates", side_effect=finish),
+        ):
+            async with asyncio.timeout(5):
+                await self.worker.run("binding", self.ctx)
+        self.assertTrue(stopped.is_set())
+        self.assertEqual(self.outcomes(), ["complete"])
+
+    async def test_only_accepted_new_ticket_replaces_a_pending_receipt(self) -> None:
+        pending, closed = asyncio.Event(), asyncio.Event()
+
+        async def route(
+            binding: str, method: str, args: Frame, *, parent: int | None = None
+        ) -> Frame:
+            if method == "accept":
+                if args["ticket"] == "bad":
+                    raise ServiceError("interrupted")
+                return self.ctx | {"handle": "next", "ended_at": None}
+            if args["handle"] == "next":
+                self.assertTrue(closed.is_set())
+                self.calls.append((method, args))
+                return {}
+            response = await self.call(binding, method, args, parent=parent)
+            if method == "complete":
+                pending.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    closed.set()
+            return response
+
+        self.link.call.side_effect = route
+        params: Frame = {
+            "service": "ear.processor",
+            "version": "1.0",
+            "method": "start",
+            "caller": {"module": "ear.core.main", "instance": "i"},
+        }
+        async with asyncio.timeout(5):
+            previous = self.worker.job = asyncio.create_task(
+                self.worker.run("binding", self.ctx)
+            )
+            await pending.wait()
+            with self.assertRaises(ServiceError):
+                await self.worker.invoke(8, params | {"arguments": {"ticket": "bad"}})
+            self.assertFalse(previous.done())
+            await self.worker.invoke(9, params | {"arguments": {"ticket": "new"}})
+            self.assertTrue(previous.cancelled())
+            assert self.worker.job
+            await self.worker.job
+        self.assertEqual(self.outcomes(), ["complete", "reject"])
+        self.assertEqual(self.calls[-1][1]["handle"], "next")
+
+    async def test_quiet_boundary_is_zero_records_not_rejection(self) -> None:
+        self.frames = RATE
+        self.parts = [Segment(0, RATE, bytes(2 * RATE))]
+        for media in ("audio/wav", "audio/mp4"):
+            for delta in (-1000, 1000):
+                self.calls.clear()
+                self.ctx.update(
+                    media_type=media,
+                    ended_at=(
+                        START + duration(RATE) + timedelta(microseconds=delta)
+                    ).isoformat(),
+                )
+                await self.worker.run("binding", self.ctx)
+                self.assertEqual(self.calls[-1][0], "complete")
+                self.assertEqual(self.calls[-1][1]["records"], [])
+        self.assertNotIn("window", (self.root / "events").read_text())
 
     async def test_recognition_and_each_window_need_current_grant(self) -> None:
         for self.deny in range(1, 5):
@@ -316,14 +465,14 @@ class TaskTests(IsolatedAsyncioTestCase):
         for extra, reason in [
             ({"file_size_bytes": MAX_INPUT + 1}, "input-too-large"),
             (
-                {"ended_at": (START + timedelta(seconds=60.201)).isoformat()},
+                {"ended_at": (START + timedelta(seconds=60.001001)).isoformat()},
                 "input-too-large",
             ),
             ({"file_size_bytes": 0}, "invalid-input"),
             ({"ended_at": None}, "invalid-input"),
         ]:
             with patch.dict(self.ctx, extra):
-                await self.fails(reason)
+                await self.rejected(reason)
                 self.assertEqual(len(self.calls), 1)
         for self.verified in (
             {},
@@ -337,27 +486,23 @@ class TaskTests(IsolatedAsyncioTestCase):
     async def test_decode_clock_and_frame_count_checked_again_before_recognition(
         self,
     ) -> None:
-        for media, device, tolerance in (
-            ("audio/wav", True, 1),
-            ("audio/mp4", False, 1),
-            ("audio/mp4", True, 200),
-        ):
-            self.ctx.update(media_type=media, device_capture=device)
+        for media in ("audio/wav", "audio/mp4"):
+            self.ctx.update(media_type=media)
             start, span, limit = tenon_speech.capture_clock(self.ctx)
             self.assertEqual(
                 (start, span, limit),
-                (START, duration(SIZE), timedelta(milliseconds=tolerance)),
+                (START, duration(SIZE), timedelta(milliseconds=1)),
             )
             with patch.dict(
                 self.ctx,
                 ended_at=(START + span + limit + timedelta(microseconds=1)).isoformat(),
             ):
-                await self.fails("invalid-input")
+                await self.rejected("invalid-input")
         for self.frames in (True, 0, SIZE - RATE, MAX_FRAMES + 1):
-            await self.fails("invalid-input")
+            await self.rejected("invalid-input")
         self.frames = SIZE
         self.parts.reverse()
-        await self.fails("invalid-input")
+        await self.rejected("invalid-input")
         self.assertFalse((self.root / "events").exists())
 
     async def test_invalid_first_window_stops_before_second_pcm_delivery(self) -> None:
@@ -381,17 +526,18 @@ class TaskTests(IsolatedAsyncioTestCase):
         ):
 
             async def forged(
+                _peer: dict[str, str],
+                _scratch: Path,
                 _parts: list[Segment],
                 _start: datetime,
                 admit: Admit,
-                _scope: str | None,
                 windows: list[int] = indices,
             ) -> list[Frame]:
                 for i in windows:
                     await admit(i, True)
                 return []
 
-            with patch.object(SpeechSlot, "run", side_effect=forged):
+            with patch.object(tenon_speech, "transcribe", side_effect=forged):
                 await self.fails("invalid-result")
             self.assertEqual(
                 sum(name == "check" for name, _ in self.calls), 2 + admitted
@@ -399,14 +545,23 @@ class TaskTests(IsolatedAsyncioTestCase):
 
     async def test_voiced_pcm_cannot_be_hidden_by_empty_results(self) -> None:
         async def pretend_silent(
-            parts: list[Segment], _start: datetime, admit: Admit, _scope: str | None
+            _peer: dict[str, str],
+            _scratch: Path,
+            parts: list[Segment],
+            _start: datetime,
+            admit: Admit,
         ) -> list[Frame]:
             for index in range(len(parts)):
                 await admit(index, False)
             return []
 
-        with patch.object(SpeechSlot, "run", side_effect=pretend_silent):
+        with patch.object(tenon_speech, "transcribe", side_effect=pretend_silent):
             await self.fails("invalid-result")
+
+    async def test_changed_decoder_fails_without_child_or_rejection(self) -> None:
+        self.tools.pin.return_value = {"ffmpeg": "changed"}
+        await self.fails("processor-failed")
+        self.decode.assert_not_awaited()
 
     async def test_stalled_decoder_is_cancelled(self) -> None:
         async def stall(*args: object) -> None:

@@ -18,9 +18,11 @@ from threading import Event
 from typing import IO
 
 if __package__:
+    from .audio_child import LAUNCH_FAILED
     from .audio_container import Track, aac_track, mp4_boxes, wav_track
     from .audio_layout import MAX_INPUT, RATE, duration, ranges
 else:  # Tenon 独立交付包保留原有扁平布局。
+    from audio_child import LAUNCH_FAILED
     from audio_container import Track, aac_track, mp4_boxes, wav_track
     from audio_layout import MAX_INPUT, RATE, duration, ranges
 
@@ -139,6 +141,8 @@ def _pipe(
             _check(stop, deadline)
             stop.wait(0.01)
         if child.returncode != 0:
+            if child.returncode == LAUNCH_FAILED:
+                raise RuntimeError("decoder launch failed")
             if child.returncode < 0:
                 raise RuntimeError("decoder terminated")
             raise InvalidAudio("decoder rejected input")

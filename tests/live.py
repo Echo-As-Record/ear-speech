@@ -5,6 +5,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import secrets
 import socket
 import subprocess
@@ -25,7 +26,7 @@ from tests.audio import tone
 from tests.fixtures import boots, fixture_peer
 
 ROOT = Path(__file__).resolve().parents[1]
-API = "/api/dev0-1"
+API = "/api/dev0-2"
 CORE = "ear.core.main"
 MODULE = "demo.speech.main"
 
@@ -67,7 +68,7 @@ def database(root: Path) -> Generator[str]:
         "-c",
         "unix_socket_directories=/var/run/postgresql,/test",
         "-c",
-        "cluster_name=template_test",
+        "cluster_name=ear_integration",
     )
     try:
 
@@ -100,7 +101,7 @@ def database(root: Path) -> Generator[str]:
                 check=False,
                 timeout=5,
             )
-            return probe.returncode == 0 and probe.stdout.strip() == "template_test"
+            return probe.returncode == 0 and probe.stdout.strip() == "ear_integration"
 
         until(ready, timeout=45)
         yield f"dbname=package_test host={folder} port=5432 user=postgres"
@@ -134,9 +135,9 @@ class Client:
             data = reply.read()
             if reply.status != status:
                 raise RuntimeError(
-                    f"{method} {path}: HTTP {reply.status}，预期 {status}"
+                    f"{method} {path.partition('?')[0]}: HTTP {reply.status}，预期 {status}"
                 )
-            return json.loads(data)
+            return {} if status == 204 else json.loads(data)
         finally:
             conn.close()
 
@@ -190,28 +191,62 @@ class Client:
         return f"{API}/raw-data/{raw}/processing/{MODULE}"
 
     def entry(self) -> Frame:
+        # Ready 不等于 Core 已探测并准入；离线处理器不在功能列表。
+        def online() -> Frame | None:
+            return next(
+                (
+                    m
+                    for m in self.request("GET", API + "/modules")["modules"]
+                    if m["id"] == MODULE
+                ),
+                None,
+            )
+
+        return until(online)
+
+    def grant(self) -> Frame | None:
         return next(
-            m
-            for m in self.request("GET", API + "/modules")["modules"]
-            if m["id"] == MODULE
+            (
+                g
+                for g in self.request("GET", API + "/users/me/module-grants")["grants"]
+                if g["id"] == MODULE
+            ),
+            None,
         )
 
-    def enable(self, on: bool) -> None:
+    def enable(self) -> None:
         entry = self.entry()
-        payload: Frame = {
-            "base_policy_revision": entry["policy_revision"],
-            "enabled": on,
-            "granted_permissions": [],
-            "granted_scope_ids": [],
-        }
-        self.request("PUT", f"{API}/modules/{entry['installation_id']}/access", payload)
+        updated = self.request(
+            "PUT",
+            f"{API}/modules/{MODULE}/access",
+            {
+                "base_policy_revision": entry["policy_revision"],
+                "confirm_inputs": True,
+            },
+        )
+        grant = self.grant()
+        assert (
+            grant
+            and grant["granted_inputs"] == updated["granted_inputs"]
+            and updated["granted_inputs"]
+        )
+
+    def revoke(self) -> None:
+        grant = self.grant()
+        assert grant
+        self.request(
+            "DELETE",
+            f"{API}/users/me/module-grants/{MODULE}?base_policy_revision={grant['policy_revision']}",
+            status=204,
+        )
+        assert self.grant() is None and self.entry()["granted_inputs"] == []
 
     def wait(self, path: str, state: str, budget: float = 15) -> Frame:
         def poll() -> Frame | None:
             task = self.request("GET", path)["latest"]
             if (
                 task
-                and task["status"] in ("succeeded", "failed", "cancelled")
+                and task["status"] in ("succeeded", "failed", "cancelled", "rejected")
                 and task["status"] != state
             ):
                 raise RuntimeError(
@@ -228,16 +263,16 @@ class Client:
 
 
 def exercise(
-    root: Path, c: Client, beta: Client, resident: bool, quick: bool
+    root: Path, c: Client, beta: Client, quick: bool
 ) -> tuple[str, Frame, list[Frame]]:
     c.login("alpha")
     beta.login("beta")
-    until(lambda: c.entry()["availability"] == "available")
-    assert not c.entry()["enabled"] and not beta.entry()["enabled"]
+    assert c.entry()["granted_inputs"] == beta.entry()["granted_inputs"] == []
+    assert c.grant() is beta.grant() is None
     before = c.upload(tone(16000), 1000000)
-    c.enable(True)
+    c.enable()
     assert c.request("GET", before) == {"latest": None}
-    cross = not resident and not quick
+    cross = not quick
     if cross:
         (root / "slow").touch()
     started = time.monotonic()
@@ -254,7 +289,7 @@ def exercise(
         assert (
             x["raw_data_id"] == done["raw_data_id"]
             and x["producer"] == MODULE
-            and x["producer_version"] == "0.3.0"
+            and x["producer_version"] == "0.4.0"
         )
         assert (
             x["type"] == "speech"
@@ -269,34 +304,26 @@ def exercise(
         "已跨 60 秒初始租期。" if cross else "",
         flush=True,
     )
-    if resident:
-
-        def submit(client: Client) -> str:
-            item = client.wait(client.upload(tone(32000), 2000000), "succeeded")
-            assert item["result_count"] == item["attempts"] == 1
-            assert not (c if client is beta else beta).rows(item)
-            return boots(root)[-1]
-
-        (first,) = boots(root)
-        assert submit(c) == first and len(boots(root)) == 1
-        c.enable(False)
-        c.enable(True)
-        second = submit(c)
-        assert second != first and not (Path("/proc") / first).exists()
-        beta.enable(True)
-        third = submit(beta)
-        assert third != second and not (Path("/proc") / second).exists()
-        assert submit(beta) == third and len(boots(root)) == 3
-        assert (
-            submit(c) != third
-            and len(boots(root)) == 4
-            and not (Path("/proc") / third).exists()
-        )
-        print("短驻留：6 批 4 次启动，换账号或授权前回收旧进程。", flush=True)
+    (first,) = boots(root)
+    assert not (Path("/proc") / first).exists()
+    beta.enable()
+    for client in (c, beta, beta, c):
+        previous = boots(root)
+        item = client.wait(client.upload(tone(32000), 2000000), "succeeded")
+        assert item["result_count"] == item["attempts"] == 1
+        assert not (c if client is beta else beta).rows(item)
+        current = boots(root)
+        assert current[:-1] == previous and not (Path("/proc") / current[-1]).exists()
+    print("同账号、跨账号均逐任务启动并回收识别进程。", flush=True)
     (root / "partial").touch()
     retry = c.upload(payload, 38000000)
     failed = c.wait(retry, "failed")
-    assert failed["result_count"] is None and not c.rows(failed)
+    assert (
+        failed["result_count"] is None
+        and "rejection" not in failed
+        and failed["failure"]
+        and not c.rows(failed)
+    )
     remove_marker(root, "partial")
     req = {
         "request_id": str(uuid.uuid7()),
@@ -323,33 +350,42 @@ def exercise(
     c.request("PATCH", url, correction, status=409)
     silent = tone(16000)[:44] + bytes(32000)
     blank = c.wait(c.upload(silent, 1000000), "succeeded")
-    assert blank["result_count"] == 0 and not c.rows(blank)
+    assert (
+        blank["result_count"] == 0
+        and "rejection" not in blank
+        and blank["failure"] is None
+        and not c.rows(blank)
+    )
+    before_reject = boots(root)
     for data, span, reason in (
         (tone(61 * 16000), 61000000, "input-too-large"),
         (silent[:-1], 1000000, "invalid-input"),
         (silent, 2000000, "invalid-input"),
+        (silent, 1001001, "invalid-input"),
         (silent, None, "invalid-input"),
     ):
-        bad = c.wait(c.upload(data, span), "failed")
-        assert bad["failure"] == reason and not c.rows(bad)
-    if resident:
-        c.wait(c.upload(tone(32000), 2000000), "succeeded")
-    warm = boots(root)[-1]
+        bad = c.wait(c.upload(data, span), "rejected")
+        assert bad["failure"] is bad["result_count"] is None and not c.rows(bad)
+        assert (
+            bad["rejection"]["reason"] == reason and bad["rejection"]["message"].strip()
+        )
+    assert boots(root) == before_reject
     (root / "pause").touch()
     active = c.upload(tone(32000), 2000000)
     pid = root / "pid"
     until(lambda: pid.is_file() and pid.stat().st_size)
     child = Path("/proc") / pid.read_text()
-    assert child.exists() and (not resident or child.name == warm)
-    c.enable(False)
+    assert child.exists() and boots(root)[-1] == child.name
+    c.revoke()
     cancelled = c.wait(active, "cancelled")
     until(lambda: not child.exists())
     assert not c.rows(cancelled)
-    if resident:
-        (root / "resume").touch()
-        c.enable(True)
-        c.wait(c.upload(tone(32000), 2000000), "succeeded")
-        assert boots(root)[-1] != warm and (Path("/proc") / boots(root)[-1]).exists()
+    (root / "resume").touch()
+    c.enable()
+    c.wait(c.upload(tone(32000), 2000000), "succeeded")
+    assert (
+        boots(root)[-1] != child.name and not (Path("/proc") / boots(root)[-1]).exists()
+    )
     print("末窗失败不发布、显式重试、手工修订、静音、超限和撤权均通过。", flush=True)
     return path, done, rows
 
@@ -366,18 +402,13 @@ def remove_marker(folder: Path, name: str) -> None:
     marker.unlink()
 
 
-def check(root: Path, args: argparse.Namespace, dsn: str, resident: bool) -> None:
-    source, approved, runtime = root / "source", root / "approved", root / "runtime"
+def check(root: Path, args: argparse.Namespace, dsn: str) -> None:
+    source, runtime = root / "source", root / "runtime"
     package = [sys.executable, "-EBs", ROOT / "build_package.py"]
-    digest = run(
-        *package,
-        "build",
-        source,
-        args.decoder_bin,
-        fixture_peer(root, resident=resident),
-        "--fixture",
-        *(["--resident"] if resident else []),
+    name = run(
+        *package, "build", source, args.decoder_bin, fixture_peer(root), "--fixture"
     )
+    assert name == run(*package, "check", source) == "测试替身（非识别）"
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -387,40 +418,55 @@ def check(root: Path, args: argparse.Namespace, dsn: str, resident: bool) -> Non
     )
     cfg.chmod(0o600)
 
-    def ear(script: str, *params: str | Path) -> str:
-        return run(args.ear_python, "-EBs", script, *params, cwd=args.ear)
-
+    instance = run(
+        args.ear_python,
+        "-EBs",
+        "-m",
+        "tests.integration.standard_core",
+        "--config",
+        cfg,
+        "--output",
+        root / "platform",
+        cwd=args.ear,
+    )
+    assert str(uuid.UUID(instance)) == instance
     tenon = [args.tenon, "--root", runtime]
 
     def manage(*params: str | Path) -> None:
         run(*tenon, *params)
 
-    instance = ear("main.py", "--config", cfg, "--init").split("：")[-1]
-    ear("tenon_packages.py", root / "platform")
-    manage("inspect", source)
-    ear("app_deploy.py", "stage-processor", source, approved)
-    assert len(digest) == 64 and run(*package, "check", approved, "--staged") == digest
-    manage("install", root / "platform/core", "--approve")
-    manage("install", approved, "--approve")
-    ear(
-        "app_deploy.py",
-        "register-processor",
-        approved,
-        "--config",
-        cfg,
-        "--approve",
-        "--expected-fingerprint",
-        digest,
-    )
-    deps = root / "additional.toml"
-    deps.write_text(ear("app_deploy.py", "requirements", "--config", cfg) + "\n")
+    # 这里只自动批准本轮生成的两个合成测试包，不能照搬为真实安装审批。
+    for folder in (root / "platform/core", source):
+        report = run(*tenon, "inspect", folder)
+        (fingerprint,) = re.findall(
+            r"^fingerprint=(sha256-v1:[a-f0-9]{64})$", report, re.MULTILINE
+        )
+        install = (
+            "install",
+            folder,
+            "--approve",
+            "--expected-fingerprint",
+            fingerprint,
+        )
+        if folder == source:
+            # 审核后即使只改变 SDK 一个字节，也不能沿用先前的批准值。
+            sdk = source / "tenon_sdk.py"
+            original = sdk.read_bytes()
+            try:
+                sdk.write_bytes(original + b"\n")
+                mismatch = subprocess.run(
+                    [*tenon, *install], check=False, capture_output=True, timeout=15
+                )
+                assert mismatch.returncode > 0
+            finally:
+                sdk.write_bytes(original)
+        manage(*install)
     (runtime / "config" / f"{CORE}.toml").write_text(
         f"config_path={json.dumps(str(cfg))}\n"
     )
-    manage("set-requires", CORE, deps)
     for provider, consumer, svc in [
         (CORE, MODULE, "ear.task_context"),
-        (MODULE, CORE, "demo.speech"),
+        (MODULE, CORE, "ear.processor"),
     ]:
         manage("grant", provider, "provide", svc)
         manage("grant", consumer, "consume", svc)
@@ -459,10 +505,10 @@ def check(root: Path, args: argparse.Namespace, dsn: str, resident: bool) -> Non
             assert host.returncode == 0
 
     with running():
-        path, done, rows = exercise(root, client, Client(port), resident, args.quick)
+        path, done, rows = exercise(root, client, Client(port), args.quick)
     assert not (Path("/proc") / boots(root)[-1]).exists()
     with running():
-        until(lambda: client.entry()["availability"] == "available")
+        assert client.entry()["granted_inputs"]
         assert client.wait(path, "succeeded") == done and client.rows(done) == rows
         print("宿主重启后，原会话、批次及记录逐项一致。", flush=True)
 
@@ -490,9 +536,7 @@ if __name__ == "__main__":
     )  # 保留虚拟环境入口，不解析到系统解释器。
     args.tenon = args.tenon.resolve(strict=True)
     args.decoder_bin = args.decoder_bin.resolve(strict=True)
-    for resident in (False, True):
-        print("resident-v1" if resident else "one-shot", flush=True)
-        with tempfile.TemporaryDirectory(prefix="ear-speech-", dir="/var/tmp") as temp:
-            root = Path(temp)
-            with database(root) as dsn:
-                check(root, args, dsn, resident)
+    with tempfile.TemporaryDirectory(prefix="ear-speech-", dir="/var/tmp") as temp:
+        root = Path(temp)
+        with database(root) as dsn:
+            check(root, args, dsn)

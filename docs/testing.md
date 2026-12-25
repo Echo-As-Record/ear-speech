@@ -11,7 +11,7 @@ uv sync --locked --no-dev --python 3.14
 uv run --no-sync python -B -m unittest -v
 ```
 
-测试覆盖打包、自检、模型和运行模式、PCM 窗口、采样时钟、重复或不完整回复、撤权、超时及子进程回收。模型方法由测试替身代替；不会启动实际推理或使用用户材料。
+测试覆盖打包、自检、标准处理器描述、逐任务识别进程、PCM 窗口、1 毫秒时间容差、重复或不完整回复、打回、撤权、超时及进程回收。模型方法由测试替身代替；不会启动实际推理或使用用户材料。
 
 ## 二、真实解码
 
@@ -29,7 +29,7 @@ uv run --no-sync python -B -m tests.audio --decoder-bin "$work/decoder/bin" --en
 
 ## 三、真实宿主 + 隔离 Ear 实例
 
-需要 Docker、Git、Rust 1.91.1 或兼容工具链，且能拉取 `postgres:17-alpine`。不要在生产机器上运行未经审阅的代码。下面只取公开固定版本，不引用开发机上的其他检出：
+需要 Docker、Git、Rust 1.91.1 或兼容工具链，且能拉取 `postgres:17-alpine`。不要在生产机器上运行未经审阅的代码。下面只取公开固定版本，不引用开发机上的其他检出。`EAR_COMMIT` 请填入 [CI](../.github/workflows/check.yml) 的同名完整提交号；该修订须提供 `tests.integration.standard_core` 测试入口。
 
 ```sh
 : "${work:?请先完成第二步}"
@@ -39,8 +39,8 @@ fetch_at() {
   git -C "$work/$1" checkout -q --detach FETCH_HEAD
   test "$(git -C "$work/$1" rev-parse HEAD)" = "$2"
 }
-fetch_at tenon-host 2a120cbbf22b080ad6cc1746eb320067976c1a5d
-fetch_at Echo-As-Record 64030498ccd6a8def6e8f7b94e78ba448bae4f54
+fetch_at tenon-host f219643ad5ac42f9b418a0eafac7bf1f1f4b4157
+fetch_at Echo-As-Record "${EAR_COMMIT:?请核对 CI 固定的 Ear 修订}"
 cargo build --manifest-path "$work/tenon-host/Cargo.toml" --release --locked
 UV_PROJECT_ENVIRONMENT="$work/core-env" uv sync --project "$work/Echo-As-Record" --locked --no-dev --python 3.14
 docker pull postgres:17-alpine
@@ -49,6 +49,6 @@ uv run --no-sync python -B -m tests.live \
   --tenon "$work/tenon-host/target/release/tenon" --decoder-bin "$work/decoder/bin"
 ```
 
-[联调驱动](../tests/live.py)按模板使用独立运行根、非联网临时 PostgreSQL 和回环 HTTP。只通过 Core 公开 CLI、HTTP 及 Tenon 服务交互，不导入 Core 私有源码，不接受现有实例、真实原件、用户令牌或模型路径。驱动会自行清理临时实例；手工准备的工具目录由你保管，用完核对路径后清理。
+[联调驱动](../tests/live.py)使用独立运行根、无网络的临时 PostgreSQL 和回环 HTTP。数据库只通过新建的 Unix 套接字访问，库名 `package_test`、集群标记 `ear_integration`。独立 Ear 解释器在其源码目录运行一次 `-EBs -m tests.integration.standard_core --config CONFIG --output OUT`，生成 `OUT/core` 并输出实例 UUID。两包分别经 Tenon `inspect` 后绑定指纹安装。核对 `/info` 的实例身份后，才向临时实例注册两个合成账号。驱动不接受已有实例、真实原件、用户令牌或模型路径；会自行清理临时实例，手工准备的工具目录请用完核对后清理。
 
-两种模式都使用明确标记为 `synthetic-protocol-only` 的本地替身。检查首次授权不补扫、跨账号隔离、重传、38 秒两窗一批、第二窗失败不得部分发布、显式重试与修订冲突、静音、超限、撤权和宿主重启。单次模式还模拟跨 60 秒初始租期，短驻留模式检查分区和进程复用。两条验收命令可分别使用 `--quick` 跳过长解码或跨租期用例，不能代替完整验收。
+只使用明确标记为 `synthetic-protocol-only` 的本地替身。检查 `dev0-2` 在线列表、首次授权不补扫、跨账号隔离、重传、38 秒两窗一批、同账号和跨账号逐次启动与回收、第二窗失败无部分记录、显式重试与修订冲突。区分静音成功零条、损坏或超限打回以及运行失败。另验跨 60 秒初始租期、本人撤权和宿主重启回读。两条验收命令可分别用 `--quick` 跳过长解码或跨租期用例，不能代替完整验收。

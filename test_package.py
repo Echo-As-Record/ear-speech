@@ -29,19 +29,19 @@ class StandaloneTests(TestCase):
         self.worker = self.root / "worker"
         self.package = self.root / "speech"
 
-    def test_single_and_resident_are_distinct_and_unsigned(self) -> None:
-        fingerprints: set[str] = set()
-        for flag in (False, True):
+    def test_independent_fixture_and_model_packages(self) -> None:
+        for flag, title in (
+            (True, "测试替身（非识别）"),
+            (False, "语音转写（短录音）"),
+        ):
             dest = self.root / str(flag)
-            digest = build(dest, self.root, self.worker, fixture=True, resident=flag)
-            checked = inspect_speech(dest, staged=False)
-            self.assertIsNone(checked.proof)
-            self.assertEqual(checked.fingerprint, digest)
-            self.assertEqual("mode" in checked.peer, flag)
-            self.assertEqual("同账号短时复用" in checked.name, flag)
-            with self.assertRaises(ValueError):
-                checked.execution_proof()
-            self.assertFalse((dest / "ear-delivery.json").exists())
+            self.assertEqual(build(dest, self.root, self.worker, fixture=flag), title)
+            checked = inspect_speech(dest)
+            self.assertEqual(checked.name, title)
+            self.assertEqual(set(checked.peer), {"path", "model", "sha256"})
+            self.assertEqual(
+                {p.name for p in dest.glob("*.json")}, {"peer.json", "decoder.json"}
+            )
             self.assertFalse((dest / "tenon_rpc.py").exists())
             self.assertTrue((dest / "TENON-LICENSE").is_file())
             subprocess.run(
@@ -55,37 +55,39 @@ class StandaloneTests(TestCase):
                 check=True,
                 timeout=10,
             )
-            fingerprints.add(digest)
-        self.assertEqual(len(fingerprints), 2)
 
     def test_mismatched_mode_or_model_is_rejected_without_execution(self) -> None:
         build(self.package, self.root, self.worker, fixture=True)
         path = self.package / "peer.json"
         original = json.loads(path.read_bytes())
         for change in (
-            {"mode": "resident-v1"},
             {"mode": "unknown"},
             {"model": "unknown"},
             {"sha256": "0" * 64},
         ):
             path.write_text(json.dumps(original | change))
             with self.assertRaises(ValueError):
-                inspect_speech(self.package, staged=False)
+                inspect_speech(self.package)
         path.write_text(json.dumps(original))
         for external in (self.worker, self.root / "ffmpeg", self.root / "ffprobe"):
             data = external.read_bytes()
             external.write_bytes(data + b"# changed\n")
             with self.assertRaises(ValueError):
-                inspect_speech(self.package, staged=False)
+                inspect_speech(self.package)
             external.write_bytes(data)
 
-    def test_staged_stamp_cannot_hide_replaced_code(self) -> None:
-        digest = build(self.package, self.root, self.worker, fixture=True)
-        stamp = self.package / "ear-delivery.json"
-        stamp.write_text(json.dumps({"proof": "a" * 64, "fingerprint": digest}))
-        checked = inspect_speech(self.package)
-        code = self.package / "tenon_speech.py"
-        code.write_bytes(code.read_bytes() + b"\n# changed\n")
-        with self.assertRaises(ValueError):
+    def test_changed_manifest_or_extra_file_is_rejected(self) -> None:
+        build(self.package, self.root, self.worker, fixture=True)
+        manifest = self.package / "package.toml"
+        original = manifest.read_text()
+        for changed in (
+            original.replace('"ear.processor"', '"other.service"'),
+            original.replace("optional = false", "optional = true"),
+        ):
+            manifest.write_text(changed)
+            with self.assertRaisesRegex(ValueError, "manifest"):
+                inspect_speech(self.package)
+        manifest.write_text(original)
+        (self.package / "extra.json").write_text("{}")
+        with self.assertRaisesRegex(ValueError, "layout"):
             inspect_speech(self.package)
-        self.assertNotIn("a" * 64, repr(checked))

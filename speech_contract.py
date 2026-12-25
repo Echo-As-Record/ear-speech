@@ -16,7 +16,21 @@ FORMAT = "demo.speech.v1"
 MAX_FRAMES = 60 * RATE
 MAX_ROWS = 100
 MAX_BATCH = 256 * 1024
-RESIDENT = "resident-v1"
+
+
+def describe() -> dict[str, Any]:
+    """能力仅描述输入与输出契约；身份、版本由宿主绑定提供。"""
+    return {
+        "inputs": [
+            {
+                "type": "audio",
+                "unformatted": True,
+                "media_types": ["audio/mp4", "audio/wav"],
+            }
+        ],
+        "outputs": [{"type": "speech", "format": FORMAT, "evidence": "inferred"}],
+        "formats": [{"name": FORMAT, "template": "{text}", "definition": schema()}],
+    }
 
 
 def schema() -> dict[str, Any]:

@@ -10,7 +10,7 @@ __pycache__/
 .DS_Store
 
 # 管理员私有成品、运行根和实例数据绝不能进入仓库。
-ear-delivery.json
+*-delivery.json
 /staged/
 /runtime/
 /instance/

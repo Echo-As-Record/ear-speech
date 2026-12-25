@@ -14,22 +14,27 @@ if __package__:
     from .audio_decoder import InvalidAudio, Segment, Tools, decode_async
     from .audio_layout import MAX_INPUT, RATE, duration, ranges
     from .delivery import inspect_speech
-    from .speech_contract import MAX_FRAMES, validate
-    from .speech_peer import SpeechSlot, pin
+    from .speech_contract import MAX_FRAMES, describe, validate
+    from .speech_peer import pin, transcribe
 else:  # Tenon 独立交付包保留原有扁平布局。
     from audio_decoder import InvalidAudio, Segment, Tools, decode_async
     from audio_layout import MAX_INPUT, RATE, duration, ranges
     from delivery import inspect_speech
-    from speech_contract import MAX_FRAMES, validate
-    from speech_peer import SpeechSlot, pin
+    from speech_contract import MAX_FRAMES, describe, validate
+    from speech_peer import pin, transcribe
 
 
 STALLED = 45.0
 MODEL_STALLED = 75.0
+TOLERANCE = timedelta(milliseconds=1)
+REJECTIONS = {
+    "input-too-large": "仅支持不超过 60 秒且不超过 128 MiB 的短录音。",
+    "invalid-input": "录音格式、时长或采集时间不符合短录音转写要求。",
+}
 
 
 def context_binding(link: Session) -> str | None:
-    return link.select("ear.task_context", "ear.core.main", "1.0")
+    return link.select("ear.task_context", "ear.core.main", "2.0")
 
 
 class InputTooLarge(InvalidAudio):
@@ -51,12 +56,19 @@ def capture_clock(ctx: Frame) -> tuple[datetime, timedelta, timedelta]:
         or ctx["ended_at"] is None
     ):
         raise InvalidAudio
-    start = datetime.fromisoformat(ctx["started_at"])
-    span = datetime.fromisoformat(ctx["ended_at"]) - start
-    if size > MAX_INPUT or span > timedelta(seconds=60.2):
+    try:
+        start = datetime.fromisoformat(ctx["started_at"])
+        end = datetime.fromisoformat(ctx["ended_at"])
+    except TypeError, ValueError:
+        raise InvalidAudio from None
+    if start.tzinfo is None or end.tzinfo is None:
+        raise InvalidAudio
+    span = end - start
+    if size > MAX_INPUT or span > duration(MAX_FRAMES) + TOLERANCE:
         raise InputTooLarge
-    device_mp4 = ctx["media_type"] == "audio/mp4" and ctx.get("device_capture") is True
-    return start, span, timedelta(milliseconds=200 if device_mp4 else 1)
+    if span < duration(RATE) - TOLERANCE:
+        raise InvalidAudio
+    return start, span, TOLERANCE
 
 
 async def read_window(window: Frame, expected: int) -> bytes:
@@ -84,16 +96,17 @@ async def read_window(window: Frame, expected: int) -> bytes:
 
 
 class SpeechWorker:
-    service = "demo.speech"
+    service = "ear.processor"
 
-    def __init__(self, link: Session, tools: Tools, proof: str, peer: dict[str, str]):
+    def __init__(
+        self, link: Session, tools: Tools, peer: dict[str, str], pins: dict[str, str]
+    ):
         self.link = link
         self.tools = tools
-        self.proof = proof
+        self.pins = pins
         self.lock = asyncio.Lock()
         self.job: asyncio.Task[None] | None = None
         self.peer = peer
-        self.slot: SpeechSlot | None = None
 
     async def call(
         self, target: str, method: str, args: Frame, *, parent: int | None = None
@@ -107,32 +120,55 @@ class SpeechWorker:
             raise ServiceError("invalid-result")
         return cast(Frame, result)
 
-    async def shutdown(self) -> None:
-        # 只有宿主退出才关闭常驻槽位；接收新任务时只取消上次尝试。
-        await self.cancel_job()
-        if self.slot:
-            await self.slot.close()
-
-    async def start(self, i: int, params: Frame) -> Frame:
+    async def invoke(self, i: int, params: Frame) -> Frame:
         binding = context_binding(self.link)
+        args = params["arguments"]
+        instance = params["caller"]["instance"]
         if (
             not binding
             or params["service"] != self.service
-            or params["version"] != "2.0"
-            or params["method"] != "start"
+            or params["version"] != "1.0"
             or params["caller"]["module"] != "ear.core.main"
-            or not params["caller"]["instance"]
-            or set(params["arguments"]) != {"ticket"}
+            or not isinstance(instance, str)
+            or not instance
+            or not isinstance(args, dict)
+        ):
+            raise ServiceError("processor-unavailable")
+        args = cast(Frame, args)
+        if params["method"] == "describe" and not args:
+            return describe()
+        if (
+            params["method"] != "start"
+            or set(args) != {"ticket"}
+            or not isinstance(args["ticket"], str)
+            or not args["ticket"]
         ):
             raise ServiceError("processor-unavailable")
         async with self.lock:
             ctx = await self.call(
-                binding,
-                "accept",
-                {"ticket": params["arguments"]["ticket"], "proof": self.proof},
-                parent=i,
+                binding, "accept", {"ticket": args["ticket"]}, parent=i
             )
+            if (
+                set(ctx)
+                != {
+                    "handle",
+                    "type",
+                    "format",
+                    "media_type",
+                    "started_at",
+                    "ended_at",
+                    "timezone",
+                    "file_size_bytes",
+                }
+                or not isinstance(ctx["handle"], str)
+                or not ctx["handle"]
+            ):
+                raise ServiceError("invalid-result")
+            # Core 同时只派一件；新票据已核准后才可结束上一次迟迟未返回的调用。
+            # 等旧任务的本地清理完成再启动新任务，不能因旧回执丢失而永远忙碌。
             await self.cancel_job()
+            if context_binding(self.link) != binding:
+                raise ServiceError("interrupted")
             self.job = asyncio.create_task(self.run(binding, ctx))
             return {"accepted": True}
 
@@ -152,12 +188,12 @@ class SpeechWorker:
                     # 检查不会续期或伪造读进度。撤权、失联或绑定变化使后台解码退出。
                     await self.check(binding, auth)
 
-        async def consume() -> None:
+        async def consume() -> Frame:
             # 只有原件读取、验证、进入识别和有序窗口重置时限；心跳与轮询不能续它。
             async with asyncio.timeout(STALLED) as deadline:
-                await process(deadline)
+                return await process(deadline)
 
-        async def process(deadline: asyncio.Timeout) -> None:
+        async def process(deadline: asyncio.Timeout) -> Frame:
             start, span, tolerance = capture_clock(ctx)
             scratch = Path(self.link.resources["runtime"])
             total = ctx["file_size_bytes"]
@@ -177,6 +213,8 @@ class SpeechWorker:
                 if set(verified) != {"verified"} or verified["verified"] is not True:
                     raise InvalidResult
                 deadline.reschedule(asyncio.get_running_loop().time() + STALLED)
+                if await asyncio.to_thread(self.tools.pin) != self.pins:
+                    raise ValueError("decoder identity changed")
                 await self.check(binding, auth)
                 decoding.set()
                 parts: list[Segment] = []
@@ -213,18 +251,20 @@ class SpeechWorker:
                 != ranges(frames)
             ):
                 raise InvalidAudio
-            scope = ctx.get("scope") if "mode" in self.peer else None
-            rows = await self.candidates(
-                binding, auth, start, frames, parts, scope, deadline
-            )
-            await self.call(binding, "complete", receipt | {"records": rows})
+            rows = await self.candidates(binding, auth, start, frames, parts, deadline)
+            return receipt | {"records": rows}
 
         reason = None
-        tasks = (asyncio.create_task(monitor()), asyncio.create_task(consume()))
+        result = None
+        watcher = asyncio.create_task(monitor())
+        work = asyncio.create_task(consume())
         try:
-            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            for task in done:
-                task.result()
+            await asyncio.wait((watcher, work), return_when=asyncio.FIRST_COMPLETED)
+            if watcher.done():
+                # 同时完成时优先处理撤权、失联等监控异常。
+                watcher.result()
+                raise ServiceError("interrupted")
+            result = work.result()
         except InputTooLarge:
             reason = "input-too-large"
         except InvalidResult:
@@ -236,14 +276,24 @@ class SpeechWorker:
         except OSError, ValueError, KeyError, TypeError, RuntimeError:
             reason = "processor-failed"
         finally:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-        if reason:
-            try:
-                await self.call(binding, "fail", auth | {"reason": reason})
-            except ServiceError, RpcError, OSError:
-                pass
+            watcher.cancel()
+            work.cancel()
+            await asyncio.gather(watcher, work, return_exceptions=True)
+
+        # 收拢监控与计算后只选一种终态。回执丢失不代表 Core 没有提交，不能补发 fail。
+        if result is not None:
+            method, payload = "complete", result
+        elif reason in REJECTIONS:
+            method, payload = (
+                "reject",
+                auth | {"reason": reason, "message": REJECTIONS[reason]},
+            )
+        else:
+            method, payload = "fail", auth | {"reason": reason}
+        try:
+            await self.call(binding, method, payload)
+        except ServiceError, RpcError, OSError, EOFError:
+            pass
 
     async def cancel_job(self) -> None:
         if self.job:
@@ -262,7 +312,6 @@ class SpeechWorker:
         start: datetime,
         frames: int,
         parts: list[Segment],
-        scope: str | None,
         deadline: asyncio.Timeout,
     ) -> list[Frame]:
         voiced: list[bool] = []
@@ -283,9 +332,9 @@ class SpeechWorker:
             voiced.append(active)
 
         await approve()
-        if self.slot is None:
-            self.slot = SpeechSlot(self.peer, Path(self.link.resources["runtime"]))
-        rows = await self.slot.run(parts, start, admit, scope)
+        rows = await transcribe(
+            self.peer, Path(self.link.resources["runtime"]), parts, start, admit
+        )
         # 与逐窗检查分离：提交前按本次实际准入的窗口、模型和原件时钟重建整批。
         try:
             validate(rows, start, self.peer["model"], frames, voiced)
@@ -297,29 +346,24 @@ class SpeechWorker:
 async def main() -> None:
     link = await Session.stdio(busy_type="overloaded")
     package = await asyncio.to_thread(inspect_speech, Path.cwd())
-    proof, peer, pins = package.execution_proof(), package.peer, package.decoder
+    peer, pins = package.peer, package.decoder
     tools = Tools(Path(pins["ffmpeg_path"]), Path(pins["ffprobe_path"]))
-    worker = SpeechWorker(link, tools, proof, peer)
+    worker = SpeechWorker(link, tools, peer, pins)
 
     async def initialize(settings: Frame) -> None:
         if settings or not context_binding(link):
             raise ValueError("expected Core")
         await asyncio.to_thread(tools.verify, pins)
-        if (
-            await asyncio.to_thread(
-                pin, Path(peer["path"]), peer["model"], resident="mode" in peer
-            )
-            != peer
-        ):
+        if await asyncio.to_thread(pin, Path(peer["path"]), peer["model"]) != peer:
             raise ValueError("worker changed")
 
     await link.run(
         "demo.speech.main",
-        "0.3.0",
+        "0.4.0",
         initialize,
-        worker.start,
+        worker.invoke,
         link.stopping.wait,
-        worker.shutdown,
+        worker.cancel_job,
     )
 
 
