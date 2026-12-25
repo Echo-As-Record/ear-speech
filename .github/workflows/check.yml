@@ -14,7 +14,7 @@ env:
   RUFF_NO_CACHE: 'true'
   UV_LINK_MODE: copy
   UV_PROJECT_ENVIRONMENT: ${{ github.workspace }}/.venv
-  EAR_COMMIT: '02e46ff4c708526bbb09ddd37877677ff6400f40'
+  EAR_COMMIT: '6520c614533f3ac34c7dfa5379e07afadcc04127'
 
 jobs:
   package:
