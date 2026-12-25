@@ -188,7 +188,7 @@ class Client:
                 "multipart/form-data; boundary=" + boundary,
             )
             assert receipt["sha256"] == meta["sha256"]
-        return f"{API}/raw-data/{raw}/processing/{MODULE}"
+        return f"{API}/processing?raw_data_id={raw}&processor={MODULE}&limit=1"
 
     def entry(self) -> Frame:
         # Ready 不等于 Core 已探测并准入；离线处理器不在功能列表。
@@ -218,7 +218,7 @@ class Client:
         entry = self.entry()
         updated = self.request(
             "PUT",
-            f"{API}/modules/{MODULE}/access",
+            f"{API}/users/me/module-grants/{MODULE}",
             {
                 "base_policy_revision": entry["policy_revision"],
                 "confirm_inputs": True,
@@ -243,7 +243,9 @@ class Client:
 
     def wait(self, path: str, state: str, budget: float = 15) -> Frame:
         def poll() -> Frame | None:
-            task = self.request("GET", path)["latest"]
+            page = self.request("GET", path)
+            assert page["next_cursor"] is None
+            task = page["items"][0] if page["items"] else None
             if (
                 task
                 and task["status"] in ("succeeded", "failed", "cancelled", "rejected")
@@ -271,7 +273,7 @@ def exercise(
     assert c.grant() is beta.grant() is None
     before = c.upload(tone(16000), 1000000)
     c.enable()
-    assert c.request("GET", before) == {"latest": None}
+    assert c.request("GET", before) == {"items": [], "next_cursor": None}
     cross = not quick
     if cross:
         (root / "slow").touch()
@@ -329,15 +331,17 @@ def exercise(
         "request_id": str(uuid.uuid7()),
         "policy_revision": c.entry()["policy_revision"],
         "retry_processing_id": failed["id"],
+        "raw_data_id": failed["raw_data_id"],
+        "processor": MODULE,
     }
-    c.request("POST", retry, req)
+    c.request("POST", API + "/processing", req)
     retried = c.wait(retry, "succeeded")
     assert (
         retried["id"] == failed["id"]
         and retried["attempts"] == 2
         and len(c.rows(retried)) == 2
     )
-    assert c.request("POST", retry, req) == retried
+    assert c.request("POST", API + "/processing", req) == retried
     original = c.rows(retried)[0]
     url = f"{API}/records/{original['id']}?base_revision={original['revision']}"
     correction = {"data": original["data"] | {"text": "用户修订的合成样例。"}}
@@ -484,11 +488,12 @@ def check(root: Path, args: argparse.Namespace, dsn: str) -> None:
                 if host.poll() is not None:
                     raise RuntimeError("Tenon 提前退出")
                 try:
-                    info = client.request("GET", "/info")
+                    info = Client(port).request("GET", "/info")
                 except ConnectionError, TimeoutError:
                     return False
                 # 即使有端口竞争，也绝不向未经核对的已有服务注册或上传。
                 assert info["instance_id"] == instance and info["mode"] == "normal"
+                assert API.removeprefix("/api/") in info["api_versions"]
                 return True
 
             try:
