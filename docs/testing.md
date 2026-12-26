@@ -8,9 +8,9 @@
 
 **交给独立开发者之前**：
 
-- 以当前仓库的受审提交为工作起点，按[公开任务协议](https://github.com/Echo-As-Record/Echo-As-Record/blob/455231c7894cfbcdeb7fefd413e1f1fcfcfd80e6/docs/development/live-tasks.md)与[设置声明](https://github.com/Echo-As-Record/Echo-As-Record/blob/455231c7894cfbcdeb7fefd413e1f1fcfcfd80e6/docs/development/role-services.md#个人业务设置声明)实现，使用下文 [CI](../.github/workflows/check.yml) 中完整 `EAR_COMMIT` 和锁定的 Tenon 提交。启动前再次确认对应 PR、分支和基线兼容，不依赖同机其他检出。原型联调不等于正式包验收。
+- 以当前仓库的受审提交为工作起点，按[公开任务协议](https://github.com/Echo-As-Record/Echo-As-Record/blob/2932cb316a3a4157d30d8066cd13e9b9d059af41/docs/development/live-tasks.md)与[设置声明](https://github.com/Echo-As-Record/Echo-As-Record/blob/2932cb316a3a4157d30d8066cd13e9b9d059af41/docs/development/role-services.md#个人业务设置声明)实现，使用下文 [CI](../.github/workflows/check.yml) 中完整 `EAR_COMMIT` 和锁定的 Tenon 提交。启动前再次确认对应 PR、分支和基线兼容，不依赖同机其他检出。原型联调不等于正式包验收。
 - 先单独装配 `ear.audio.ambient`。现有原型装配器绑定转写入口，不能靠伪造入口绕过；沿用独立受限解码，不导入旧组合引擎，不改旧格式。运行身份、授权与回退见[产品边界](../README.md#下一版声音包协议草案尚未交付)。
-- 先将下方合成向量接入未来模块的测试，再接入核准的本地 PANNs。临时原件、模型进程和可变状态都只属于本次执行；不得保留上一份原件或跨窗事件状态。无模型时也应能验证设置、窗口和发布协议。
+- 下方合成向量已接入业务测试。下一步在隔离环境联调处理器入口和发布协议，再接入核准的本地 PANNs。临时原件、模型进程和可变状态都只属于本次执行；不得保留上一份原件或跨窗事件状态。
 
 **独立开发的验收目标**：只改声音仓库，围绕固定的公开服务编写程序；Core 和宿主仅用于隔离联调。使用合成资料，不接入现有实例。需要公共契约变更时回到主线讨论，不直接修改上游。
 
@@ -32,7 +32,15 @@
 
 [固定向量和记录样本](../tests/contracts/ambient.vectors.json)均为合成数据。`runs` 各项是 `[类别 ID, 全局起帧, 终帧不含, 分数]`，每帧 10 ms，未列出即无命中。`expected_ms` 为 `[类别 ID, 起点毫秒, 终点不含, 峰值]`，相对 `clock_origin`。按窗截取后裁到实际录音末端，再按实际覆盖毫秒比较最短时长；不向下取整阈值。相同类别的连续达标帧构成一段，分数取最大值。不同类别独立，比较结果时不依赖同刻类别顺序。全保留不是保留逐帧矩阵；只去除 `Speech` 不删除其他类别。按固定类别表校对 ID，不按译名匹配。
 
-[现有测试](../tests/test_ambient_contract.py)只检查样本、设置和预期的一致性，不能替代正式推理。接入后把实测事件与每一组预期逐项对照。另验 5/15/30 分钟整段覆盖、完成前不可见、过量和末窗失败不发布、不自行重放。模型常驻留到另行评估冷启动、收益、隔离和资源回收后再做。
+[契约测试](../tests/test_ambient_contract.py)检查样本自洽性。[业务测试](../tests/test_ambient.py)将各组 `runs` 展开为逐类分数，调用[环境音处理逻辑](../modules/ambient/processor.py)后与 `expected_ms` 和完整记录样本对照。按下节同步环境后可单独运行：
+
+```sh
+uv run --no-sync python -B -m unittest -v tests.test_ambient_contract tests.test_ambient
+```
+
+采用[包模板的业务与宿主分层](https://github.com/Echo-As-Record/ear-package-template/tree/1dc0d49703f33da09ede2912b5fcf32066ef48de/modules/text_count)。`process` 接收从起点开始的完整 16 kHz 单声道 PCM16 流、实际采样数、带时区的采集起点、完整个人设置快照和本次模型会话。不要把旧转写的解码分块直接当检测窗：它会为不足一秒的尾段移动边界。环境音从第零帧起每 480000 个采样切窗，末窗按实际长度处理。适配器负责核验固定分类表及模型版本，每类返回恰好覆盖本窗的 10 ms 分数，去掉补零多出的帧。业务层不依赖转写入口或 Core。
+
+合成测试覆盖 5/15/30 分钟整段、单次会话、末窗故障和超量不返回部分候选。不代表真实 PANNs、进程回收或宿主发布已验收；后续仍须验证完成前不可见、失败整批回滚和未知结果不重放。跨任务常驻另行评估。
 
 ## 一、独立工程
 
