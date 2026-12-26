@@ -1,217 +1,196 @@
-"""Bounded, offline normalization. The caller owns the verified input spool and the clock origin."""
+"""受限 FFprobe 读取音轨和时钟；FFmpeg 输出 16 kHz 单声道 PCM16。"""
 
 import asyncio
-import hashlib
+import io
+import json
 import os
-import selectors
 import stat
-import struct
-import subprocess
 import sys
-import time
-from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
-from threading import Event
-from typing import IO
+from typing import IO, Any
 
 from .child import LAUNCH_FAILED
-from .container import Track, aac_track, mp4_boxes, wav_track
-from .pcm import MAX_INPUT, RATE, duration
+from .pcm import MAX_INPUT, MAX_SECONDS, RATE, duration
 
-BUDGET = 35.0
-PROBE_LIMIT = 16 << 20
-BLOCK = 64 << 10
+DURATION_TOLERANCE_MS = 100
+BIN = Path(__file__).resolve().parent / "bin"
 _FLAGS = ("-hide_banner", "-loglevel", "error", "-max_alloc", "16777216")
-_FIELDS = (
-    "stream=codec_name,profile,codec_type,channels,sample_rate,time_base,start_pts,duration_ts"
-    ":packet=pts,duration,pos,size:packet_side_data=side_data_type,skip_samples,discard_padding"
-)
+_STREAM = "stream=codec_type,codec_name,profile,channels,sample_rate,time_base,start_pts,duration_ts"
+_AAC = ":packet=pts,duration:packet_side_data=skip_samples,discard_padding:format_tags=iTunSMPB"
 
 
 class InvalidAudio(ValueError):
-    """Public errors must not carry subprocess text or paths."""
+    """原件不适用；不得向外暴露工具输出或本地路径。"""
 
 
-@dataclass(frozen=True)
-class Tools:
-    ffmpeg: Path
-    ffprobe: Path
-
-    def pin(self) -> dict[str, str]:
-        pins: dict[str, str] = {}
-        for name, path in [("ffmpeg", self.ffmpeg), ("ffprobe", self.ffprobe)]:
-            info = path.lstat()
-            if (
-                not path.is_absolute()
-                or path.resolve() != path
-                or path.name != name
-                or not stat.S_ISREG(info.st_mode)
-                or not os.access(path, os.X_OK)
-                or info.st_mode & 0o022
-            ):
-                raise ValueError("invalid decoder installation")
-            with path.open("rb") as f:
-                pins[name] = hashlib.file_digest(f, "sha256").hexdigest()
-            pins[name + "_path"] = str(path)
-        return pins
-
-    def verify(self, pins: dict[str, str]) -> None:
-        if self.pin() != pins:
-            raise ValueError("decoder identity changed")
-        for path in (self.ffmpeg, self.ffprobe):
-            protocols = subprocess.check_output(
-                [path, "-hide_banner", "-protocols"],
-                env={},
-                cwd="/",
-                stdin=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=3,
-            )
-            if (
-                protocols.split()
-                != b"Supported file protocols: Input: fd pipe Output: fd pipe".split()
-            ):
-                raise ValueError("requires an fd/pipe only build")
-
-
-def _check(stop: Event, deadline: float) -> None:
-    if stop.is_set() or time.monotonic() >= deadline:
-        raise TimeoutError("decoder interrupted")
-
-
-def _pipe(
-    tool: Path,
-    args: tuple[str, ...],
-    source: IO[bytes],
-    stop: Event,
-    deadline: float,
-    limit: int,
-    sink: IO[bytes] | None = None,
-) -> tuple[bytearray, int]:
-    _check(stop, deadline)
-    source.seek(0)
-    launcher = Path(__file__).resolve().with_name("child.py")
-    # Keep the decoder in the Tenon module's group. No shell, filename, credential,
-    # writable input descriptor, extra inherited FD or public stderr.
-    child = subprocess.Popen(
-        [sys.executable, "-IBS", str(launcher), str(tool), *_FLAGS, *args],
-        stdin=source,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        close_fds=True,
-        env={},
-        cwd="/",
-    )
-    data = bytearray()
-    n = 0
-    try:
-        assert child.stdout is not None
-        with child.stdout as out, selectors.DefaultSelector() as sel:
-            sel.register(out, selectors.EVENT_READ)
-            while True:
-                _check(stop, deadline)
-                if not sel.select(0.05):
-                    continue
-                part = os.read(out.fileno(), min(BLOCK, limit - n + 1))
-                if not part:
-                    break
-                if n + len(part) > limit:
-                    raise InvalidAudio("output over budget")
-                n += len(part)
-                if sink is None:
-                    data.extend(part)
-                elif sink.write(part) != len(part):
-                    raise OSError("short scratch write")
-        while child.poll() is None:
-            _check(stop, deadline)
-            stop.wait(0.01)
-        if child.returncode != 0:
-            if child.returncode == LAUNCH_FAILED:
-                raise RuntimeError("decoder launch failed")
-            if child.returncode < 0:
-                raise RuntimeError("decoder terminated")
-            raise InvalidAudio("decoder rejected input")
-        return data, n
-    finally:
-        if child.poll() is None:
-            child.kill()
-        child.wait()
-
-
-def _input(kind: str) -> tuple[str, ...]:
-    base = (
-        "-threads",
-        "1",
-        "-protocol_whitelist",
-        "fd",
-        "-format_whitelist",
-        kind,
-        "-max_streams",
-        "1",
-        "-err_detect",
-        "explode",
-        "-f",
-        kind,
-    )
-    if kind == "mov":
-        return (
-            *base,
-            "-enable_drefs",
-            "0",
-            "-use_absolute_path",
-            "0",
-            "-codec_whitelist",
-            "aac",
-        )
-    return (*base, "-codec_whitelist", "pcm_s16le")
-
-
-def _inspect(
-    tools: Tools, src: IO[bytes], size: int, media: str, stop: Event, deadline: float
-) -> Track:
-    if not 0 < size <= MAX_INPUT or os.fstat(src.fileno()).st_size != size:
-        raise InvalidAudio("invalid source size")
-    try:
-        if media == "audio/wav":
-            return wav_track(src, size)
-        if media != "audio/mp4":
-            raise InvalidAudio("unknown media")
-        boxes = mp4_boxes(src, size)
-        reply, _ = _pipe(
-            tools.ffprobe,
-            (*_input("mov"), "-show_entries", _FIELDS, "-of", "json=compact=1", "fd:"),
-            src,
-            stop,
-            deadline,
-            PROBE_LIMIT,
-        )
-        return aac_track(reply, src, boxes)
-    except (
-        ValueError,
-        TypeError,
-        IndexError,
-        AttributeError,
-        KeyError,
-        OverflowError,
-        struct.error,
-        RecursionError,
+def _check_extent(source: IO[bytes], size: int, media: str) -> None:
+    """FFmpeg 可以成功解码被截断的尾部元数据；只检查外层长度，不解析内部结构。"""
+    if (
+        type(size) is not int
+        or not 12 <= size <= MAX_INPUT
+        or os.fstat(source.fileno()).st_size != size
     ):
+        raise InvalidAudio("invalid source size")
+    if media == "audio/wav":
+        if source.read(12) != b"RIFF" + (size - 8).to_bytes(4, "little") + b"WAVE":
+            raise InvalidAudio("invalid WAV extent")
+        return
+    if media != "audio/mp4":
+        raise InvalidAudio("unsupported media")
+    offset = 0
+    for _ in range(32):
+        source.seek(offset)
+        header = source.read(8)
+        if len(header) != 8 or (offset == 0 and header[4:] != b"ftyp"):
+            break
+        length = int.from_bytes(header[:4], "big")
+        if length == 0 and header[4:] == b"mdat":
+            return
+        if length == 1:
+            extended = source.read(8)
+            length = int.from_bytes(extended, "big")
+            if len(extended) != 8 or length < 16:
+                break
+        if not 8 <= length <= size - offset:
+            break
+        offset += length
+        if offset == size:
+            return
+    raise InvalidAudio("invalid MP4 extent")
+
+
+def _aac_samples(info: dict[str, Any], start: int, total: int) -> tuple[int, int]:
+    """返回有效采样数和含末包填充的采样数。不能把中间缺帧当作尾差。"""
+    packets = info["packets"]
+    pts = packets[0]["pts"]
+    if (pts, start) not in ((-1024, 0), (0, 0), (0, 2112)):
+        raise InvalidAudio("invalid AAC origin")
+    skip = start - pts
+    # 只核对时钟。即使中间缺了 20 ms，解码也可能成功且总长仍在容差内。
+    expected_skip = [{"skip_samples": skip, "discard_padding": 0}] if skip else []
+    for i, packet in enumerate(packets):
+        if (
+            packet["pts"] != pts
+            or packet["duration"] != min(1024, total - pts)
+            or packet.get("side_data_list", []) != (expected_skip if i == 0 else [])
+        ):
+            raise InvalidAudio("discontinuous AAC timeline")
+        pts += 1024
+    if not total <= pts < total + 1024:
+        raise InvalidAudio("incomplete AAC timeline")
+    if not start:
+        return total, pts
+    # 由 FFprobe 提取无缝播放标签，不在 Python 中遍历 Apple 的嵌套 box。
+    fields = info["format"]["tags"]["iTunSMPB"].split()
+    delay, padding, samples = (int(s, 16) for s in fields[1:4])
+    if (
+        total != pts
+        or delay != start
+        or not 0 <= padding < 1024
+        or samples + delay + padding != total
+    ):
+        raise InvalidAudio("invalid AAC trim")
+    return samples, pts - delay
+
+
+def _frames(reply: bytes, codec: str, span: timedelta) -> tuple[int, int, int]:
+    """期望的解码长度、允许的含填充长度、最终可用于检测的长度。"""
+    try:
+        info = json.loads(reply)
+        (stream,) = info["streams"]
+        rate = int(stream["sample_rate"])
+        samples = full = stream["duration_ts"]
+        if (
+            stream["codec_type"] != "audio"
+            or stream["codec_name"] != codec
+            or stream["channels"] not in (1, 2)
+            or not RATE <= rate <= 48000
+            or stream["time_base"] != f"1/{rate}"
+            or type(samples) is not int
+        ):
+            raise InvalidAudio("unsupported track")
+        if codec == "aac":
+            if stream["profile"] != "LC":
+                raise InvalidAudio("unsupported AAC profile")
+            samples, full = _aac_samples(info, stream["start_pts"], samples)
+        if not rate <= samples <= MAX_SECONDS * rate:
+            raise InvalidAudio("unsupported duration")
+        frames = (samples * RATE + rate - 1) // rate
+        full_frames = (full * RATE + rate - 1) // rate
+    except InvalidAudio:
+        raise
+    except ValueError, TypeError, KeyError, IndexError, AttributeError, RecursionError:
         raise InvalidAudio("invalid track") from None
 
+    # 先剔除编码填充，再与采集时长比较。容差不能用来放行缺帧。
+    if abs(duration(frames) - span) > timedelta(milliseconds=DURATION_TOLERANCE_MS):
+        raise InvalidAudio("capture clock mismatch")
+    usable = frames
+    if duration(frames) > span:
+        usable = (span // timedelta(microseconds=1)) * RATE // 1_000_000
+        if usable < RATE:
+            raise InvalidAudio("recording too short")
+    return frames, full_frames, usable
 
-def decode(
-    tools: Tools,
+
+async def _run(
+    tool: Path, args: list[str], source: IO[bytes], sink: IO[bytes], limit: int
+) -> int:
+    source.seek(0)
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-IBS",
+        str(Path(__file__).resolve().with_name("child.py")),
+        str(tool),
+        *_FLAGS,
+        *args,
+        stdin=source,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        cwd="/",
+        env={},
+        close_fds=True,
+    )
+    try:
+        assert proc.stdout is not None
+        n = 0
+        while block := await proc.stdout.read(65536):
+            n += len(block)
+            if n > limit:
+                raise InvalidAudio("output over budget")
+            if sink.write(block) != len(block):
+                raise OSError("short scratch write")
+        code = await proc.wait()
+        if code == LAUNCH_FAILED or code < 0:
+            raise RuntimeError("decoder launch failed or terminated")
+        if code:
+            raise InvalidAudio("decoder rejected input")
+        return n
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            # 取消、超时或超量时先排空管道并回收子进程，再释放原件。
+            await proc.communicate()
+
+
+def _readonly(spool: IO[bytes]) -> IO[bytes]:
+    # 重新打开匿名文件而不是 dup：子进程不能继承原件的写权限和偏移量。
+    spool.flush()
+    return open(f"/proc/self/fd/{spool.fileno()}", "rb", buffering=0)
+
+
+async def decode(
     spool: IO[bytes],
     media: str,
     size: int,
     pcm: IO[bytes],
-    stop: Event,
+    span: timedelta,
     *,
-    budget: float = BUDGET,
-    clock: tuple[timedelta, timedelta] | None = None,
+    bin_dir: Path = BIN,
+    budget: float = 35.0,
 ) -> int:
-    """调用方提供空的匿名临时文件。成功时返回帧数，PCM 已回到起点。"""
+    """span 是原件声明的采集时长。成功才可消费已回卷的匿名 PCM 文件。"""
     target = os.fstat(pcm.fileno())
     if (
         not stat.S_ISREG(target.st_mode)
@@ -220,81 +199,31 @@ def decode(
         or pcm.tell()
     ):
         raise ValueError("expected an empty anonymous PCM file")
-    deadline = time.monotonic() + budget
-    spool.flush()
-    with open(f"/proc/self/fd/{spool.fileno()}", "rb", buffering=0) as src:
-        track = _inspect(tools, src, size, media, stop, deadline)
-        if clock is not None:
-            span, tolerance = clock
-            if abs(duration(track.frames) - span) > tolerance:
-                raise InvalidAudio("capture clock mismatch")
-        kind = "mov" if media == "audio/mp4" else "wav"
-        args = (
-            "-nostdin",
-            "-xerror",
-            "-filter_threads",
-            "1",
-            *_input(kind),
-            "-c:a",
-            track.codec,
-            "-i",
-            "fd:",
-            "-map",
-            "0:a:0",
-            "-vn",
-            "-sn",
-            "-dn",
-            "-map_metadata",
-            "-1",
-            "-map_chapters",
-            "-1",
-            "-ac",
-            "1",
-            "-ar",
-            str(RATE),
-            "-c:a",
-            "pcm_s16le",
-            "-threads:a",
-            "1",
-            "-f",
-            "s16le",
-            "pipe:1",
-        )
-        _, n = _pipe(
-            tools.ffmpeg, args, src, stop, deadline, 2 * track.full_frames, pcm
-        )
-        if n not in (2 * track.frames, 2 * track.full_frames):
-            raise InvalidAudio("timeline mismatch")
-        # Only a packet-table-justified AAC suffix may be discarded. Never synthesize missing frames.
-        pcm.truncate(2 * track.frames)
-        pcm.seek(0)
-        _check(stop, deadline)
-        return track.frames
-
-
-async def decode_async(
-    tools: Tools,
-    spool: IO[bytes],
-    media: str,
-    size: int,
-    pcm: IO[bytes],
-    clock: tuple[timedelta, timedelta],
-) -> int:
-    stop = Event()
-    job = asyncio.create_task(
-        asyncio.to_thread(decode, tools, spool, media, size, pcm, stop, clock=clock)
-    )
-    # wait 不向线程任务传播取消。即使宿主关闭和绑定失效同时到达，也先回收
-    # 子进程并消费线程结果，不能提前关闭仍在使用的匿名输入。
-    cancelled = False
-    while not job.done():
-        try:
-            await asyncio.wait((job,))
-        except asyncio.CancelledError:
-            cancelled = True
-            stop.set()
-    if cancelled:
-        if not job.cancelled():
-            job.exception()
-        raise asyncio.CancelledError
-    return job.result()
+    with _readonly(spool) as src:
+        _check_extent(src, size, media)
+        aac = media == "audio/mp4"
+        kind, codec = ("mov", "aac") if aac else ("wav", "pcm_s16le")
+        # fmt: off
+        options = [
+            "-threads", "1", "-protocol_whitelist", "fd", "-format_whitelist", kind,
+            "-max_streams", "1", "-err_detect", "explode", "-f", kind, "-codec_whitelist", codec,
+        ]
+        if aac:
+            options += ["-enable_drefs", "0", "-use_absolute_path", "0"]
+        probe = [*options, "-show_entries", _STREAM + (_AAC if aac else ""), "-of", "json=compact=1", "fd:"]
+        convert = [
+            "-nostdin", "-xerror", "-filter_threads", "1", *options, "-i", "fd:",
+            "-map", "0:a:0", "-ac", "1", "-ar", str(RATE), "-c:a", "pcm_s16le",
+            "-threads:a", "1", "-f", "s16le", "pipe:1",
+        ]
+        # fmt: on
+        async with asyncio.timeout(budget):
+            with io.BytesIO() as reply:
+                await _run(bin_dir / "ffprobe", probe, src, reply, 8 << 20)
+                frames, full, usable = _frames(reply.getvalue(), codec, span)
+            n = await _run(bin_dir / "ffmpeg", convert, src, pcm, 2 * full)
+            if n not in (2 * frames, 2 * full):
+                raise InvalidAudio("incomplete PCM")
+            pcm.truncate(2 * usable)
+            pcm.seek(0)
+            return usable

@@ -1,6 +1,7 @@
 """受限解码器的离线回归；只合成音频，不启动服务或写入记录。"""
 
 import argparse
+import asyncio
 import io
 import os
 import subprocess
@@ -9,11 +10,11 @@ from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
-from threading import Event
 
-from modules.ambient.decoder import InvalidAudio, Tools, decode
+from modules.ambient.decoder import InvalidAudio, decode
 from modules.ambient.pcm import RATE
 from modules.ambient.processor import Model, process
+from tools.build_decoder import verify as verify_binary
 
 
 def tone(frames: int, rate: int = RATE, channels: int = 1) -> bytes:
@@ -25,7 +26,7 @@ def tone(frames: int, rate: int = RATE, channels: int = 1) -> bytes:
     return output.getvalue()
 
 
-def encode(encoder: Path, body: bytes, *, tracks: int = 1) -> bytes:
+def encode(encoder: Path, body: bytes, *, tracks: int = 1, gap: bool = False) -> bytes:
     # 独立合成目录，不向编码器暴露数据库、宿主目录或实际采集文件。
     with TemporaryDirectory(dir="/var/tmp", prefix="ear-tone-") as folder:
         out = Path(folder) / "tone.m4a"
@@ -40,6 +41,7 @@ def encode(encoder: Path, body: bytes, *, tracks: int = 1) -> bytes:
                 "-i",
                 "pipe:0",
                 *(["-map", "0:a:0"] * tracks),
+                *(["-af", r"asetpts=PTS+gte(T\,1)*320"] if gap else []),
                 "-c:a",
                 "aac",
                 "-b:a",
@@ -55,7 +57,9 @@ def encode(encoder: Path, body: bytes, *, tracks: int = 1) -> bytes:
         return out.read_bytes()
 
 
-def direct(tools: Tools, folder: Path, body: bytes, media: str, frames: int) -> None:
+async def direct(
+    bin_dir: Path, folder: Path, body: bytes, media: str, frames: int
+) -> None:
     sizes: list[int] = []
 
     def score(window: bytes) -> dict[str, list[float]]:
@@ -71,19 +75,28 @@ def direct(tools: Tools, folder: Path, body: bytes, media: str, frames: int) -> 
     model = Model("synthetic-protocol-only", {"/m/06mb1": "Rain"}, score)
     with TemporaryFile(dir=folder) as source, TemporaryFile(dir=folder) as pcm:
         source.write(body)
-        count = decode(tools, source, media, len(body), pcm, Event())
+        count = await decode(
+            source,
+            media,
+            len(body),
+            pcm,
+            timedelta(seconds=frames / RATE),
+            bin_dir=bin_dir,
+        )
         assert count == frames
         rows = process(pcm, count, origin, settings, nullcontext(model))
-    assert sizes == ([480000] * 60 if frames == 1800 * RATE else [480000, 480000, 4000])
-    assert len(rows) == len(sizes)
+    windows, tail = divmod(frames, 480000)
+    assert sizes == [480000] * windows + ([tail] if tail else [])
+    assert len(rows) == windows + int(tail >= 3200)
+    end = frames if tail >= 3200 else windows * 480000
     assert datetime.fromisoformat(rows[-1]["ended_at"]) == origin + timedelta(
-        seconds=frames / RATE
+        seconds=end / RATE
     )
 
 
-def verify(bin_dir: Path, encoder: Path, quick: bool = False) -> None:
-    tools = Tools(bin_dir / "ffmpeg", bin_dir / "ffprobe")
-    tools.verify(tools.pin())
+async def verify(bin_dir: Path, encoder: Path, quick: bool = False) -> None:
+    for binary in ("ffmpeg", "ffprobe"):
+        verify_binary(bin_dir / binary)
     with TemporaryDirectory(prefix="ear-decode-", dir="/var/tmp") as tmp:
         root = Path(tmp)
         frames = 964000
@@ -92,17 +105,26 @@ def verify(bin_dir: Path, encoder: Path, quick: bool = False) -> None:
         multi = encode(encoder, wav, tracks=2)
         stereo = tone(44100 * 60 + 11025, 44100, 2)
         for pcm, compressed in ((wav, aac), (stereo, encode(encoder, stereo))):
-            direct(tools, root, pcm, "audio/wav", frames)
-            direct(tools, root, compressed, "audio/mp4", frames)
-        for rejected, media in (
-            (multi, "audio/mp4"),
-            (aac[:-20], "audio/mp4"),
-            (b"no mp4", "audio/mp4"),
-            (aac, "audio/wav"),
-            (wav[:-1], "audio/wav"),
+            await direct(bin_dir, root, pcm, "audio/wav", frames)
+            await direct(bin_dir, root, compressed, "audio/mp4", frames)
+        # 199 ms 的尾窗编码后解码为 208 ms；填充不能让它满足 200 ms 门槛。
+        for ms in (30199, 30200):
+            await direct(
+                bin_dir, root, encode(encoder, tone(ms * 16)), "audio/mp4", ms * 16
+            )
+        for rejected, media, span in (
+            (multi, "audio/mp4", frames),
+            (aac[:-20], "audio/mp4", frames),
+            (b"no mp4", "audio/mp4", frames),
+            (aac, "audio/wav", frames),
+            (wav[:-1], "audio/wav", frames),
+            (wav + b"x", "audio/wav", frames),
+            (tone(RATE * 2, channels=3), "audio/wav", RATE * 2),
+            (tone(16000, 8000), "audio/wav", RATE * 2),
+            (encode(encoder, tone(32400), gap=True), "audio/mp4", 32400),
         ):
             try:
-                direct(tools, root, rejected, media, frames)
+                await direct(bin_dir, root, rejected, media, span)
             except InvalidAudio:
                 pass
             else:
@@ -113,7 +135,7 @@ def verify(bin_dir: Path, encoder: Path, quick: bool = False) -> None:
         )
         if not quick:
             long_audio = encode(encoder, tone(1800 * RATE))
-            direct(tools, root, long_audio, "audio/mp4", 1800 * RATE)
+            await direct(bin_dir, root, long_audio, "audio/mp4", 1800 * RATE)
             print("30 分钟合成 AAC → 28,800,000 帧，60 个连续窗口。", flush=True)
 
 
@@ -125,8 +147,10 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if not __debug__ or os.getuid() == 0:
         parser.error("需要非 root 账号，不能关闭断言")
-    verify(
-        args.decoder_bin.resolve(strict=True),
-        args.encoder.resolve(strict=True),
-        args.quick,
+    asyncio.run(
+        verify(
+            args.decoder_bin.resolve(strict=True),
+            args.encoder.resolve(strict=True),
+            args.quick,
+        )
     )

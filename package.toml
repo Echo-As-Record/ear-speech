@@ -1,0 +1,22 @@
+manifest_version = 1
+
+[package]
+namespace = "ear"
+id = "audio"
+version = "0.1.0"
+
+[[modules]]
+id = "ambient"
+name = "环境音事件"
+description = "用本地 PANNs 检测录音中的声音事件，不生成转写或说话人信息。"
+version = "0.1.0"
+protocol = "1.0"
+command = ["./python/bin/python3.14", "-ISB", "modules/ambient/main.py"]
+
+[modules.provides]
+"ear.processor" = ["2.0"]
+
+[[modules.requires]]
+service = "ear.task_context"
+version = "3.0"
+optional = false
