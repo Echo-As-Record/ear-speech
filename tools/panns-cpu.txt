@@ -1,0 +1,6 @@
+# CPython 3.14, Linux; no CUDA, no network model loader. ARM64 release / x86_64 verification.
+torch @ https://download-r2.pytorch.org/whl/cpu/torch-2.11.0%2Bcpu-cp314-cp314-manylinux_2_28_aarch64.whl#sha256=71676f6a9a84bbd385e010198b51fa1c2324fb8f3c512a32d2c81af65f68f4c9 ; platform_machine == 'aarch64'
+torchaudio @ https://download-r2.pytorch.org/whl/cpu/torchaudio-2.11.0%2Bcpu-cp314-cp314-manylinux_2_28_aarch64.whl#sha256=591ed8279f0170ef28933873f65e9f5f8c439287088ef6285cda65988b0ba614 ; platform_machine == 'aarch64'
+torch @ https://download-r2.pytorch.org/whl/cpu/torch-2.11.0%2Bcpu-cp314-cp314-manylinux_2_28_x86_64.whl#sha256=f8481ea9088e4e5b81178a75aabdbb658bde8639bc1a15fd5d8f930abc966735 ; platform_machine == 'x86_64'
+torchaudio @ https://download-r2.pytorch.org/whl/cpu/torchaudio-2.11.0%2Bcpu-cp314-cp314-manylinux_2_28_x86_64.whl#sha256=34c5dcd704e17a2b01c097b4fe3b5f83c5cdbc42b9f2abd095e026c588f873d4 ; platform_machine == 'x86_64'
+numpy==2.3.5

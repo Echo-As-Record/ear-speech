@@ -18,4 +18,16 @@ third-party materials.
 The optional decoder tool builds FFmpeg (LGPL-2.1-or-later configuration) and
 musl separately; keep their accompanying licenses, notices, source archives and
 rebuild instructions together when distributing that bundle. Neither those
-binaries nor inference engines, models or weights are distributed in this tree.
+binaries nor third-party model weights are distributed in this tree.
+
+The local CPU forward pass implements the Cnn14_DecisionLevelMax architecture
+and is checked against Qiuqiang Kong's panns-inference 0.1.1:
+https://github.com/qiuqiangkong/panns_inference
+PANNs: Large-Scale Pretrained Audio Neural Networks for Audio Pattern Recognition,
+Qiuqiang Kong, Yin Cao, Turab Iqbal, Yuxuan Wang, Wenwu Wang, Mark Plumbley.
+Pretrained Cnn14_DecisionLevelMax_mAP=0.385.pth: https://doi.org/10.5281/zenodo.3987831
+Google AudioSet class label indices: https://research.google.com/audioset/
+Weights and AudioSet annotations: https://creativecommons.org/licenses/by/4.0/
+AudioSet ontology: https://github.com/audioset/ontology (CC BY-SA 4.0).
+When distributing a runtime, check the terms and retain attribution and
+licenses for the model, class labels, and all bundled libraries.
