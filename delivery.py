@@ -88,17 +88,17 @@ def inspect_speech(root: Path) -> Package:
     doc = tomllib.loads(config["package.toml"].decode())
     if doc != {
         "manifest_version": 1,
-        "package": {"namespace": "demo", "id": "speech", "version": "0.4.0"},
+        "package": {"namespace": "demo", "id": "speech", "version": "0.5.0"},
         "modules": [
             {
                 "id": "main",
                 "name": name,
-                "version": "0.4.0",
+                "version": "0.5.0",
                 "protocol": "1.0",
                 "command": ["./run"],
-                "provides": {"ear.processor": ["1.0"]},
+                "provides": {"ear.processor": ["2.0"]},
                 "requires": [
-                    {"service": "ear.task_context", "version": "2.0", "optional": False}
+                    {"service": "ear.task_context", "version": "3.0", "optional": False}
                 ],
             }
         ],

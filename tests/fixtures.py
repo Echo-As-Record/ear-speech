@@ -29,7 +29,10 @@ for line in sys.stdin.buffer:
     if (base/'slow').exists():time.sleep(32)
     if (base/'pause').exists() and not (base/'resume').exists():
         (base/'pid').write_text(str(os.getpid()))
-        time.sleep(90)
+        until=time.monotonic()+45
+        while not (base/'resume').exists():
+            if time.monotonic()>until:sys.exit(3)
+            time.sleep(.02)
     partial=i==1 and (base/'partial').exists()
     result=dict(index=i,status='partial' if partial else 'complete',segments=[] if partial else [dict(first_frame=1600,after_frame=n-1600,speaker='S01',text='合成协议测试，不是语音识别结果。')])
     print(json.dumps(result),flush=True)

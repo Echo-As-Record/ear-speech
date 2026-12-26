@@ -6,7 +6,7 @@ import re
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryFile
-from typing import cast
+from typing import IO, cast
 
 from tenon_sdk import Frame, RpcError, ServiceError, Session
 
@@ -34,7 +34,7 @@ REJECTIONS = {
 
 
 def context_binding(link: Session) -> str | None:
-    return link.select("ear.task_context", "ear.core.main", "2.0")
+    return link.select("ear.task_context", "ear.core.main", "3.0")
 
 
 class InputTooLarge(InvalidAudio):
@@ -71,28 +71,43 @@ def capture_clock(ctx: Frame) -> tuple[datetime, timedelta, timedelta]:
     return start, span, TOLERANCE
 
 
-async def read_window(window: Frame, expected: int) -> bytes:
-    address = window["endpoint"]
+async def receive_source(
+    channel: Frame, expected: int, source: IO[bytes], deadline: asyncio.Timeout
+) -> str:
+    """在单条连接上顺序写入匿名暂存文件，按实际收到的字节计算回执。"""
     if (
-        not re.fullmatch("ear-task-[0-9a-f]{32}", address)
-        or not re.fullmatch("[0-9a-f]{64}", window["key"])
-        or type(window["size"]) is not int
-        or window["size"] != expected
-        or not 0 < expected <= 1024 * 1024
+        set(channel) != {"endpoint", "key", "size"}
+        or not re.fullmatch("ear-task-[0-9a-f]{32}", channel["endpoint"])
+        or not re.fullmatch("[0-9a-f]{64}", channel["key"])
+        or type(channel["size"]) is not int
+        or channel["size"] != expected
+        or not 0 < expected <= MAX_INPUT
     ):
-        raise ValueError("invalid window")
+        raise InvalidResult
+    digest = hashlib.sha256()
+    remaining = expected
     async with asyncio.timeout(5):
-        reader, writer = await asyncio.open_unix_connection("\0" + address)
-        try:
-            writer.write(bytes.fromhex(window["key"]))
-            await writer.drain()
-            data = await reader.readexactly(expected)
+        reader, writer = await asyncio.open_unix_connection("\0" + channel["endpoint"])
+    try:
+        writer.write(bytes.fromhex(channel["key"]))
+        await writer.drain()
+        while remaining:
+            async with asyncio.timeout(5):
+                data = await reader.read(min(remaining, 64 * 1024))
+            if not data:
+                raise EOFError("truncated input")
+            if source.write(data) != len(data):
+                raise OSError("partial write")
+            digest.update(data)
+            remaining -= len(data)
+            deadline.reschedule(asyncio.get_running_loop().time() + STALLED)
+        async with asyncio.timeout(5):
             if await reader.read(1):
-                raise ValueError("window overflow")
-            return data
-        finally:
-            writer.close()
-            await writer.wait_closed()
+                raise InvalidResult
+        return digest.hexdigest()
+    finally:
+        writer.close()
+        await writer.wait_closed()
 
 
 class SpeechWorker:
@@ -108,26 +123,24 @@ class SpeechWorker:
         self.job: asyncio.Task[None] | None = None
         self.peer = peer
 
-    async def call(
-        self, target: str, method: str, args: Frame, *, parent: int | None = None
-    ) -> Frame:
+    async def call(self, target: str, method: str, args: Frame) -> Frame:
         if context_binding(self.link) != target:
             raise ServiceError("interrupted")
-        result = await self.link.call(target, method, args, parent=parent)
+        result = await self.link.call(target, method, args)
         if context_binding(self.link) != target:
             raise ServiceError("interrupted")
         if not isinstance(result, dict):
             raise ServiceError("invalid-result")
         return cast(Frame, result)
 
-    async def invoke(self, i: int, params: Frame) -> Frame:
+    async def invoke(self, _i: int, params: Frame) -> Frame:
         binding = context_binding(self.link)
         args = params["arguments"]
         instance = params["caller"]["instance"]
         if (
             not binding
             or params["service"] != self.service
-            or params["version"] != "1.0"
+            or params["version"] != "2.0"
             or params["caller"]["module"] != "ear.core.main"
             or not isinstance(instance, str)
             or not instance
@@ -139,33 +152,27 @@ class SpeechWorker:
             return describe()
         if (
             params["method"] != "start"
-            or set(args) != {"ticket"}
-            or not isinstance(args["ticket"], str)
-            or not args["ticket"]
+            or set(args) != {"handle", "input"}
+            or not isinstance(args["handle"], str)
+            or not args["handle"]
+            or not isinstance(args["input"], dict)
+            or set(cast(Frame, args["input"]))
+            != {
+                "type",
+                "format",
+                "media_type",
+                "started_at",
+                "ended_at",
+                "timezone",
+                "file_size_bytes",
+            }
         ):
             raise ServiceError("processor-unavailable")
+        ctx: Frame = {"handle": args["handle"], **args["input"]}
         async with self.lock:
-            ctx = await self.call(
-                binding, "accept", {"ticket": args["ticket"]}, parent=i
-            )
-            if (
-                set(ctx)
-                != {
-                    "handle",
-                    "type",
-                    "format",
-                    "media_type",
-                    "started_at",
-                    "ended_at",
-                    "timezone",
-                    "file_size_bytes",
-                }
-                or not isinstance(ctx["handle"], str)
-                or not ctx["handle"]
-            ):
-                raise ServiceError("invalid-result")
-            # Core 同时只派一件；新票据已核准后才可结束上一次迟迟未返回的调用。
-            # 等旧任务的本地清理完成再启动新任务，不能因旧回执丢失而永远忙碌。
+            # Core 每个绑定只派一件。新一轮不能接管旧绑定，也不等待丢失的终态回执。
+            if context_binding(self.link) != binding:
+                raise ServiceError("interrupted")
             await self.cancel_job()
             if context_binding(self.link) != binding:
                 raise ServiceError("interrupted")
@@ -174,22 +181,16 @@ class SpeechWorker:
 
     async def run(self, binding: str, ctx: Frame) -> None:
         auth = {"handle": ctx["handle"]}
-        decoding = asyncio.Event()
 
-        async def monitor() -> None:
-            loop = asyncio.get_running_loop()
-            heartbeat = loop.time() + 20
+        async def lost_binding() -> None:
+            # 只等待宿主的本地绑定通知，不轮询 Core 或账号策略。
             while True:
-                await asyncio.sleep(1)
-                if loop.time() >= heartbeat:
-                    await self.call(binding, "heartbeat", auth)
-                    heartbeat = loop.time() + 20
-                elif decoding.is_set():
-                    # 检查不会续期或伪造读进度。撤权、失联或绑定变化使后台解码退出。
-                    await self.check(binding, auth)
+                self.link.changed.clear()
+                if context_binding(self.link) != binding:
+                    return
+                await self.link.changed.wait()
 
         async def consume() -> Frame:
-            # 只有原件读取、验证、进入识别和有序窗口重置时限；心跳与轮询不能续它。
             async with asyncio.timeout(STALLED) as deadline:
                 return await process(deadline)
 
@@ -197,26 +198,15 @@ class SpeechWorker:
             start, span, tolerance = capture_clock(ctx)
             scratch = Path(self.link.resources["runtime"])
             total = ctx["file_size_bytes"]
-            digest = hashlib.sha256()
             with TemporaryFile(dir=scratch) as source:
-                offset = 0
-                while offset < total:
-                    window = await self.call(binding, "next", auth | {"offset": offset})
-                    data = await read_window(window, min(1024 * 1024, total - offset))
-                    if source.write(data) != len(data):
-                        raise OSError("partial write")
-                    digest.update(data)
-                    offset += len(data)
-                    deadline.reschedule(asyncio.get_running_loop().time() + STALLED)
-                receipt = auth | {"size": offset, "sha256": digest.hexdigest()}
-                verified = await self.call(binding, "verify", receipt)
-                if set(verified) != {"verified"} or verified["verified"] is not True:
-                    raise InvalidResult
+                channel = await self.call(binding, "open", auth)
+                checksum = await receive_source(channel, total, source, deadline)
+                receipt = auth | {"size": total, "sha256": checksum}
                 deadline.reschedule(asyncio.get_running_loop().time() + STALLED)
                 if await asyncio.to_thread(self.tools.pin) != self.pins:
                     raise ValueError("decoder identity changed")
-                await self.check(binding, auth)
-                decoding.set()
+                if context_binding(self.link) != binding:
+                    raise ServiceError("interrupted")
                 parts: list[Segment] = []
 
                 def collect(segment: Segment) -> None:
@@ -251,17 +241,21 @@ class SpeechWorker:
                 != ranges(frames)
             ):
                 raise InvalidAudio
-            rows = await self.candidates(binding, auth, start, frames, parts, deadline)
-            return receipt | {"records": rows}
+            rows = await self.candidates(binding, start, frames, parts, deadline)
+            for row in rows:
+                ack = await self.call(binding, "emit", auth | {"record": row})
+                if set(ack) != {"received"} or ack["received"] is not True:
+                    raise InvalidResult
+            return receipt
 
         reason = None
         result = None
-        watcher = asyncio.create_task(monitor())
+        watcher = asyncio.create_task(lost_binding())
         work = asyncio.create_task(consume())
         try:
             await asyncio.wait((watcher, work), return_when=asyncio.FIRST_COMPLETED)
             if watcher.done():
-                # 同时完成时优先处理撤权、失联等监控异常。
+                # 同时完成时优先处理绑定失效。
                 watcher.result()
                 raise ServiceError("interrupted")
             result = work.result()
@@ -301,14 +295,9 @@ class SpeechWorker:
             await asyncio.gather(self.job, return_exceptions=True)
             self.job = None
 
-    async def check(self, binding: str, auth: Frame) -> None:
-        if await self.call(binding, "check", auth) != {}:
-            raise ServiceError("processor-unavailable")
-
     async def candidates(
         self,
         binding: str,
-        auth: Frame,
         start: datetime,
         frames: int,
         parts: list[Segment],
@@ -316,8 +305,9 @@ class SpeechWorker:
     ) -> list[Frame]:
         voiced: list[bool] = []
 
-        async def approve() -> None:
-            await self.check(binding, auth)
+        def progress() -> None:
+            if context_binding(self.link) != binding:
+                raise ServiceError("interrupted")
             deadline.reschedule(asyncio.get_running_loop().time() + MODEL_STALLED)
 
         async def admit(index: int, active: bool) -> None:
@@ -328,10 +318,10 @@ class SpeechWorker:
                 or active is not bool(parts[index].pcm_s16le.strip(b"\0"))
             ):
                 raise InvalidResult
-            await approve()
+            progress()
             voiced.append(active)
 
-        await approve()
+        progress()
         rows = await transcribe(
             self.peer, Path(self.link.resources["runtime"]), parts, start, admit
         )
@@ -359,7 +349,7 @@ async def main() -> None:
 
     await link.run(
         "demo.speech.main",
-        "0.4.0",
+        "0.5.0",
         initialize,
         worker.invoke,
         link.stopping.wait,

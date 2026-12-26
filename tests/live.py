@@ -291,7 +291,7 @@ def exercise(
         assert (
             x["raw_data_id"] == done["raw_data_id"]
             and x["producer"] == MODULE
-            and x["producer_version"] == "0.4.0"
+            and x["producer_version"] == "0.5.0"
         )
         assert (
             x["type"] == "speech"
@@ -303,7 +303,7 @@ def exercise(
     assert not beta.rows(done)
     print(
         "两窗一批，首次授权、重传去重与跨账号隔离通过。",
-        "已跨 60 秒初始租期。" if cross else "",
+        "无心跳连续执行超过 60 秒。" if cross else "",
         flush=True,
     )
     (first,) = boots(root)
@@ -380,11 +380,16 @@ def exercise(
     until(lambda: pid.is_file() and pid.stat().st_size)
     child = Path("/proc") / pid.read_text()
     assert child.exists() and boots(root)[-1] == child.name
+    queued = c.upload(tone(32000), 2000000)
+    c.wait(queued, "queued")
     c.revoke()
-    cancelled = c.wait(active, "cancelled")
-    until(lambda: not child.exists())
-    assert not c.rows(cancelled)
+    assert c.wait(queued, "cancelled")["attempts"] == 0
+    assert child.exists()
+    assert not c.request("GET", c.upload(tone(32000), 2000000))["items"]
     (root / "resume").touch()
+    finished = c.wait(active, "succeeded")
+    assert len(c.rows(finished)) == 1
+    until(lambda: not child.exists())
     c.enable()
     c.wait(c.upload(tone(32000), 2000000), "succeeded")
     assert (
@@ -531,7 +536,7 @@ if __name__ == "__main__":
     )
     parser.add_argument("--tenon", required=True, type=Path, help="受信 Tenon 二进制")
     parser.add_argument("--decoder-bin", type=Path, required=True)
-    parser.add_argument("--quick", action="store_true", help="仅跳过 64 秒跨租期实验")
+    parser.add_argument("--quick", action="store_true", help="仅跳过 64 秒无心跳实验")
     args = parser.parse_args()
     if not __debug__ or sys.version_info < (3, 14) or os.getuid() == 0:
         parser.error("此验收工具要求非 root、Python 3.14+，且不关闭断言")

@@ -4,7 +4,7 @@
 
 ## 接入条件
 
-`demo.speech.main` 0.4.0 只提供 `ear.processor` 1.0，必须绑定 `ear.core.main` 的 `ear.task_context` 2.0。旧版 Core 不能用这组服务。模块身份、输入范围、记录格式 `demo.speech.v1` 与模板不变；运行时通过 `describe({})` 提供完整契约，Core 不需要读取本包或另行登记。用户授权和 Tenon 服务许可是两件事。
+`demo.speech.main` 0.5.0 只提供 `ear.processor` 2.0，必须绑定 `ear.core.main` 的 `ear.task_context` 3.0。旧版 Core 不能用这组服务。模块身份、输入范围、记录格式 `demo.speech.v1` 与模板不变；运行时通过 `describe({})` 提供完整契约，Core 不需要读取本包或另行登记。用户授权和 Tenon 服务许可是两件事。
 
 ## 装配、核对与安装
 

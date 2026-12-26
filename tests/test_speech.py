@@ -2,7 +2,9 @@
 
 import asyncio
 import hashlib
+import io
 import json
+import secrets
 import sys
 import tomllib
 from collections.abc import Callable
@@ -76,12 +78,12 @@ class ContractTests(TestCase):
             (manifest["package"]["namespace"], manifest["package"]["id"], module["id"]),
             ("demo", "speech", "main"),
         )
-        self.assertEqual(manifest["package"]["version"], "0.4.0")
-        self.assertEqual(module["version"], "0.4.0")
-        self.assertEqual(module["provides"], {"ear.processor": ["1.0"]})
+        self.assertEqual(manifest["package"]["version"], "0.5.0")
+        self.assertEqual(module["version"], "0.5.0")
+        self.assertEqual(module["provides"], {"ear.processor": ["2.0"]})
         self.assertEqual(
             module["requires"],
-            [{"service": "ear.task_context", "version": "2.0", "optional": False}],
+            [{"service": "ear.task_context", "version": "3.0", "optional": False}],
         )
         self.assertNotIn("extensions", module)
         spec = describe()
@@ -190,6 +192,72 @@ class ContractTests(TestCase):
         validate([row(1)], START, MODEL, SIZE, [False, True])
 
 
+class InputStreamTests(IsolatedAsyncioTestCase):
+    async def test_exact_size_and_digest_over_one_connection(self) -> None:
+        data = bytes(range(256)) * 5001
+        for payload in (data, data[:-1], data + b"x"):
+            with self.subTest(size=len(payload)):
+                await self.receive(data, payload)
+
+    async def receive(self, data: bytes, payload: bytes) -> None:
+        channel: Frame = {
+            "endpoint": "ear-task-" + secrets.token_hex(16),
+            "size": len(data),
+            "key": secrets.token_hex(32),
+        }
+        calls = 0
+
+        async def serve(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            nonlocal calls
+            calls += 1
+            try:
+                assert await reader.readexactly(32) == bytes.fromhex(channel["key"])
+                writer.write(payload)
+                await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        out = io.BytesIO()
+        async with (
+            await asyncio.start_unix_server(serve, "\0" + channel["endpoint"]),
+            asyncio.timeout(10) as timeout,
+        ):
+            if len(payload) == len(data):
+                self.assertEqual(
+                    await tenon_speech.receive_source(channel, len(data), out, timeout),
+                    hashlib.sha256(data).hexdigest(),
+                )
+                self.assertEqual(out.getvalue(), data)
+            else:
+                with self.assertRaises((EOFError, tenon_speech.InvalidResult)):
+                    await tenon_speech.receive_source(channel, len(data), out, timeout)
+        self.assertEqual(calls, 1)
+
+    async def test_invalid_channel_never_connects(self) -> None:
+        channel: Frame = {
+            "endpoint": "ear-task-" + secrets.token_hex(16),
+            "size": 1,
+            "key": secrets.token_hex(32),
+        }
+        with patch("asyncio.open_unix_connection") as connect:
+            async with asyncio.timeout(2) as timeout:
+                for change in (
+                    {"size": 2},
+                    {"size": True},
+                    {"key": "bad"},
+                    {"offset": 0},
+                    {"endpoint": "invalid"},
+                ):
+                    with self.assertRaises(tenon_speech.InvalidResult):
+                        await tenon_speech.receive_source(
+                            channel | change, 1, io.BytesIO(), timeout
+                        )
+            connect.assert_not_called()
+
+
 class TaskTests(IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(TemporaryDirectory(dir="/var/tmp")))
@@ -199,8 +267,8 @@ class TaskTests(IsolatedAsyncioTestCase):
         self.link.resources = {"runtime": str(self.root)}
         self.link.call.side_effect = self.call
         self.calls: list[tuple[str, Frame]] = []
-        self.deny = 0
-        self.verified: Frame = {"verified": True}
+        self.link.changed = asyncio.Event()
+        self.emitted: Frame = {"received": True}
         self.lose_reply = False
         self.tools = MagicMock(spec=Tools)
         self.tools.pin.return_value = {"ffmpeg": "test"}
@@ -220,7 +288,13 @@ class TaskTests(IsolatedAsyncioTestCase):
         }
         self.frames = SIZE
         self.parts = [Segment(lo, hi, b"xx" * (hi - lo)) for lo, hi in ranges(SIZE)]
-        self.enterContext(patch.object(tenon_speech, "read_window", return_value=b"x"))
+        self.enterContext(
+            patch.object(
+                tenon_speech,
+                "receive_source",
+                return_value=hashlib.sha256(b"x").hexdigest(),
+            )
+        )
         self.decode = self.enterContext(
             patch.object(tenon_speech, "decode_async", side_effect=self.decode_audio)
         )
@@ -246,19 +320,14 @@ class TaskTests(IsolatedAsyncioTestCase):
         self.calls.append((method, args))
         if self.lose_reply and method in ("complete", "reject", "fail"):
             raise TimeoutError
-        if method == "accept":
-            self.assertEqual(parent, 7)
-            return self.ctx
+        self.assertIsNone(parent)
+        self.assertIn(method, {"open", "emit", "complete", "reject", "fail"})
         self.assertEqual(args["handle"], "h")
-        if method == "verify":
-            return self.verified
-        if method == "check":
+        if method == "open":
             self.assertEqual(args, {"handle": "h"})
-            if (
-                self.deny
-                and sum(name == "check" for name, _ in self.calls) == self.deny
-            ):
-                raise ServiceError("interrupted")
+        if method == "emit":
+            self.assertEqual(set(args), {"handle", "record"})
+            return self.emitted
         return {}
 
     async def fails(self, reason: str) -> None:
@@ -282,18 +351,18 @@ class TaskTests(IsolatedAsyncioTestCase):
     async def test_describe_only_accepts_core_without_task_arguments(self) -> None:
         params: Frame = {
             "service": "ear.processor",
-            "version": "1.0",
+            "version": "2.0",
             "method": "describe",
             "arguments": {},
             "caller": {"module": "ear.core.main", "instance": "i"},
         }
         self.assertEqual(await self.worker.invoke(3, params), describe())
-        self.link.select.assert_called_with("ear.task_context", "ear.core.main", "2.0")
+        self.link.select.assert_called_with("ear.task_context", "ear.core.main", "3.0")
         for wrong in (
             {"caller": {"module": "other.core.main", "instance": "i"}},
             {"arguments": {"ticket": "x"}},
             {"service": "demo.speech"},
-            {"version": "2.0"},
+            {"version": "1.0"},
             {"method": "start"},
         ):
             with self.assertRaises(ServiceError):
@@ -301,19 +370,24 @@ class TaskTests(IsolatedAsyncioTestCase):
         self.link.call.assert_not_awaited()
         self.assertIsNone(self.worker.job)
 
-    async def test_start_verify_and_checks_for_decode_recognition_and_each_window(
-        self,
-    ) -> None:
+    def envelope(self, **updates: object) -> Frame:
+        meta = self.ctx | updates
+        return {"handle": meta.pop("handle"), "input": meta}
+
+    async def test_start_direct_no_polling(self) -> None:
         params: Frame = {
             "service": "ear.processor",
-            "version": "1.0",
+            "version": "2.0",
             "method": "start",
             "caller": {"module": "ear.core.main", "instance": "core"},
-            "arguments": {"ticket": "t"},
+            "arguments": self.envelope(),
         }
         for extra in (
-            {"version": "2.0"},
-            {"arguments": {"ticket": "t", "model": MODEL}},
+            {"version": "1.0"},
+            {"arguments": {"ticket": "old"}},
+            {"arguments": self.envelope(user_id=1)},
+            {"arguments": self.envelope(handle="")},
+            {"arguments": self.envelope() | {"proof": "old"}},
         ):
             with self.assertRaises(ServiceError):
                 await self.worker.invoke(7, params | extra)
@@ -321,24 +395,17 @@ class TaskTests(IsolatedAsyncioTestCase):
         assert self.worker.job
         await self.worker.job
         self.assertEqual(
-            [name for name, _ in self.calls],
-            [
-                "accept",
-                "next",
-                "verify",
-                "check",
-                "check",
-                "check",
-                "check",
-                "complete",
-            ],
+            [name for name, _ in self.calls], ["open", "emit", "emit", "complete"]
         )
-        self.assertEqual(self.calls[0][1], {"ticket": "t"})
         receipt = {"handle": "h", "size": 1, "sha256": hashlib.sha256(b"x").hexdigest()}
-        self.assertEqual(self.calls[2][1], receipt)
-        result = self.calls[-1][1]
-        self.assertEqual(result, receipt | {"records": result["records"]})
-        validate(result["records"], START, FIXTURE, SIZE, [True, True])
+        self.assertEqual(self.calls[-1][1], receipt)
+        validate(
+            [args["record"] for m, args in self.calls if m == "emit"],
+            START,
+            FIXTURE,
+            SIZE,
+            [True, True],
+        )
 
     def outcomes(self) -> list[str]:
         return [
@@ -358,45 +425,32 @@ class TaskTests(IsolatedAsyncioTestCase):
         await self.fails("processor-failed")
         self.assertEqual(self.outcomes(), ["fail"])
 
-    async def test_monitor_error_at_completion_cannot_publish_another_outcome(
-        self,
-    ) -> None:
-        computing, checking, stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    async def test_binding_change_cancels_decode_without_rpc(self) -> None:
+        computing, stopped = asyncio.Event(), asyncio.Event()
 
-        async def finish(*_args: object) -> list[Frame]:
+        async def stall(*_args: object) -> None:
             computing.set()
-            await checking.wait()
-            return []
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
 
-        async def overlap(_binding: str, _auth: Frame) -> None:
-            if computing.is_set():
-                checking.set()
-                try:
-                    await asyncio.Event().wait()
-                except asyncio.CancelledError:
-                    stopped.set()
-                    raise ServiceError("interrupted") from None
-
-        self.lose_reply = True
-        with (
-            patch.object(self.worker, "check", side_effect=overlap),
-            patch.object(self.worker, "candidates", side_effect=finish),
-        ):
-            async with asyncio.timeout(5):
-                await self.worker.run("binding", self.ctx)
+        self.decode.side_effect = stall
+        async with asyncio.timeout(3):
+            job = asyncio.create_task(self.worker.run("binding", self.ctx))
+            await computing.wait()
+            self.link.select.return_value = "replacement"
+            self.link.changed.set()
+            await job
         self.assertTrue(stopped.is_set())
-        self.assertEqual(self.outcomes(), ["complete"])
+        self.assertEqual([m for m, _ in self.calls], ["open"])
 
-    async def test_only_accepted_new_ticket_replaces_a_pending_receipt(self) -> None:
+    async def test_only_valid_new_start_replaces_a_pending_receipt(self) -> None:
         pending, closed = asyncio.Event(), asyncio.Event()
 
         async def route(
             binding: str, method: str, args: Frame, *, parent: int | None = None
         ) -> Frame:
-            if method == "accept":
-                if args["ticket"] == "bad":
-                    raise ServiceError("interrupted")
-                return self.ctx | {"handle": "next", "ended_at": None}
             if args["handle"] == "next":
                 self.assertTrue(closed.is_set())
                 self.calls.append((method, args))
@@ -413,7 +467,7 @@ class TaskTests(IsolatedAsyncioTestCase):
         self.link.call.side_effect = route
         params: Frame = {
             "service": "ear.processor",
-            "version": "1.0",
+            "version": "2.0",
             "method": "start",
             "caller": {"module": "ear.core.main", "instance": "i"},
         }
@@ -425,7 +479,9 @@ class TaskTests(IsolatedAsyncioTestCase):
             with self.assertRaises(ServiceError):
                 await self.worker.invoke(8, params | {"arguments": {"ticket": "bad"}})
             self.assertFalse(previous.done())
-            await self.worker.invoke(9, params | {"arguments": {"ticket": "new"}})
+            await self.worker.invoke(
+                9, params | {"arguments": self.envelope(handle="next", ended_at=None)}
+            )
             self.assertTrue(previous.cancelled())
             assert self.worker.job
             await self.worker.job
@@ -446,22 +502,17 @@ class TaskTests(IsolatedAsyncioTestCase):
                 )
                 await self.worker.run("binding", self.ctx)
                 self.assertEqual(self.calls[-1][0], "complete")
-                self.assertEqual(self.calls[-1][1]["records"], [])
+                self.assertNotIn("emit", [name for name, _ in self.calls])
         self.assertNotIn("window", (self.root / "events").read_text())
 
-    async def test_recognition_and_each_window_need_current_grant(self) -> None:
-        for self.deny in range(1, 5):
-            await self.fails("interrupted")
-            if self.deny == 1:
-                self.decode.assert_not_awaited()
-            if self.deny <= 2:
-                self.assertFalse((self.root / "events").exists())
-            else:
-                self.assertEqual(
-                    (self.root / "events").read_text().count("window "), self.deny - 3
-                )
+    async def test_changed_binding_never_receives_old_work(self) -> None:
+        self.link.select.return_value = "replacement"
+        await self.worker.run("binding", self.ctx)
+        self.link.call.assert_not_awaited()
+        self.decode.assert_not_awaited()
+        self.assertFalse((self.root / "events").exists())
 
-    async def test_digest_and_input_limits_precede_decode(self) -> None:
+    async def test_input_limits_precede_decode(self) -> None:
         for extra, reason in [
             ({"file_size_bytes": MAX_INPUT + 1}, "input-too-large"),
             (
@@ -474,14 +525,17 @@ class TaskTests(IsolatedAsyncioTestCase):
             with patch.dict(self.ctx, extra):
                 await self.rejected(reason)
                 self.assertEqual(len(self.calls), 1)
-        for self.verified in (
+        self.decode.assert_not_awaited()
+
+    async def test_bad_emit_ack_aborts_without_second_emit_or_complete(self) -> None:
+        for self.emitted in (
             {},
-            {"verified": 1},
-            {"verified": False},
-            {"verified": True, "extra": 1},
+            {"received": 1},
+            {"received": False},
+            {"received": True, "extra": 1},
         ):
             await self.fails("invalid-result")
-        self.decode.assert_not_awaited()
+            self.assertEqual([name for name, _ in self.calls], ["open", "emit", "fail"])
 
     async def test_decode_clock_and_frame_count_checked_again_before_recognition(
         self,
@@ -517,13 +571,7 @@ class TaskTests(IsolatedAsyncioTestCase):
         self.assertEqual((self.root / "events").read_text().count("window "), 1)
 
     async def test_missing_repeated_or_forged_window_cannot_complete(self) -> None:
-        for indices, admitted in (
-            ([1, 0], 0),
-            ([0, 0], 1),
-            ([0], 1),
-            ([0, 1], 2),
-            ([0, 1, 2], 2),
-        ):
+        for indices in ([1, 0], [0, 0], [0], [0, 1], [0, 1, 2]):
 
             async def forged(
                 _peer: dict[str, str],
@@ -539,9 +587,7 @@ class TaskTests(IsolatedAsyncioTestCase):
 
             with patch.object(tenon_speech, "transcribe", side_effect=forged):
                 await self.fails("invalid-result")
-            self.assertEqual(
-                sum(name == "check" for name, _ in self.calls), 2 + admitted
-            )
+            self.assertEqual([m for m, _ in self.calls], ["open", "fail"])
 
     async def test_voiced_pcm_cannot_be_hidden_by_empty_results(self) -> None:
         async def pretend_silent(
