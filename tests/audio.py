@@ -5,12 +5,15 @@ import io
 import os
 import subprocess
 import wave
+from contextlib import nullcontext
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Event
 
-from audio_decoder import InvalidAudio, Segment, Tools, decode
-from audio_layout import RATE
+from modules.ambient.decoder import InvalidAudio, Tools, decode
+from modules.ambient.pcm import RATE
+from modules.ambient.processor import Model, process
 
 
 def tone(frames: int, rate: int = RATE, channels: int = 1) -> bytes:
@@ -53,22 +56,29 @@ def encode(encoder: Path, body: bytes, *, tracks: int = 1) -> bytes:
 
 
 def direct(tools: Tools, folder: Path, body: bytes, media: str, frames: int) -> None:
-    spans: list[tuple[int, int]] = []
+    sizes: list[int] = []
 
-    def check(part: Segment) -> None:
-        lo, hi = part.first_frame, part.after_frame
-        assert len(part.pcm_s16le) == (hi - lo) * 2 and any(part.pcm_s16le)
+    def score(window: bytes) -> dict[str, list[float]]:
+        assert any(window)
         if media == "audio/wav" and len(body) == 44 + frames * 2:
-            assert part.pcm_s16le == body[44 + 2 * lo : 44 + 2 * hi]
-        spans.append((lo, hi))
+            start = 44 + 2 * sum(sizes)
+            assert window == body[start : start + len(window)]
+        sizes.append(len(window) // 2)
+        return {"/m/06mb1": [0.7] * ((len(window) + 319) // 320)}
 
-    with TemporaryFile(dir=folder) as source:
+    origin = datetime(2026, 1, 1, tzinfo=UTC)
+    settings = {"threshold": 0.5, "minimum_duration_ms": 200, "category_filter": "all"}
+    model = Model("synthetic-protocol-only", {"/m/06mb1": "Rain"}, score)
+    with TemporaryFile(dir=folder) as source, TemporaryFile(dir=folder) as pcm:
         source.write(body)
-        assert decode(tools, source, media, len(body), folder, Event(), check) == frames
-    if frames == 1800 * RATE:
-        assert spans == [(i * 480000, (i + 1) * 480000) for i in range(60)]
-    else:
-        assert spans == [(0, 480000), (480000, 948000), (948000, 964000)]
+        count = decode(tools, source, media, len(body), pcm, Event())
+        assert count == frames
+        rows = process(pcm, count, origin, settings, nullcontext(model))
+    assert sizes == ([480000] * 60 if frames == 1800 * RATE else [480000, 480000, 4000])
+    assert len(rows) == len(sizes)
+    assert datetime.fromisoformat(rows[-1]["ended_at"]) == origin + timedelta(
+        seconds=frames / RATE
+    )
 
 
 def verify(bin_dir: Path, encoder: Path, quick: bool = False) -> None:

@@ -1,4 +1,4 @@
-name: Speech package
+name: Ambient audio
 
 on:
   push:
@@ -9,17 +9,10 @@ on:
 permissions:
   contents: read
 
-env:
-  PYTHONDONTWRITEBYTECODE: '1'
-  RUFF_NO_CACHE: 'true'
-  UV_LINK_MODE: copy
-  UV_PROJECT_ENVIRONMENT: ${{ github.workspace }}/.venv
-  EAR_COMMIT: '2932cb316a3a4157d30d8066cd13e9b9d059af41'
-
 jobs:
-  package:
+  ambient:
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -28,46 +21,14 @@ jobs:
         with:
           version: '0.13.6'
           enable-cache: false
-      - name: Independent locked project and synthetic tests
+      - name: Static checks and offline tests
         run: |
-          uv sync --locked --no-dev --python 3.14
+          uv python install 3.14
           uvx ruff@0.17.7 check .
           uvx ruff@0.17.7 format --check .
-          uvx pyright@1.1.414 --pythonpath "$UV_PROJECT_ENVIRONMENT/bin/python"
-          uv run --no-sync python -B -m unittest -v
-
-  live:
-    needs: package
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with:
-          version: '0.13.6'
-          enable-cache: false
-      - name: Build the pinned host and prepare a separate Core environment
-        run: |
-          set -euo pipefail
-          checkout_at() {
-            git init -q "$RUNNER_TEMP/$1"
-            git -C "$RUNNER_TEMP/$1" fetch --depth=1 "https://github.com/Echo-As-Record/$1.git" "$2"
-            git -C "$RUNNER_TEMP/$1" checkout -q --detach FETCH_HEAD
-            test "$(git -C "$RUNNER_TEMP/$1" rev-parse HEAD)" = "$2"
-          }
-          uv sync --locked --no-dev --python 3.14
-          rev=$(uv run --no-sync python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["tool"]["uv"]["sources"]["tenon-module-sdk"]["rev"])')
-          [[ "$rev" =~ ^[0-9a-f]{40}$ ]]
-          checkout_at tenon-host "$rev"
-          [[ "$EAR_COMMIT" =~ ^[0-9a-f]{40}$ ]]
-          checkout_at Echo-As-Record "$EAR_COMMIT"
-          test -f "$RUNNER_TEMP/Echo-As-Record/tests/integration/standard_core.py"
-          cargo build --manifest-path "$RUNNER_TEMP/tenon-host/Cargo.toml" --release --locked
-          UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/core-env" uv sync --project "$RUNNER_TEMP/Echo-As-Record" --locked --no-dev --python 3.14
-          docker pull postgres:17-alpine
-      - name: Build a restricted decoder from digest-checked source
+          uvx pyright@1.1.414 --pythonpath "$(uv python find 3.14)"
+          "$(uv python find 3.14)" -BS -m unittest -v
+      - name: Build restricted decoder and test synthetic WAV and AAC
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends ffmpeg
@@ -76,10 +37,6 @@ jobs:
           curl -fsSL --retry 3 --max-time 150 https://ffmpeg.org/releases/ffmpeg-7.1.6.tar.xz -o "$src/ffmpeg-7.1.6.tar.xz"
           curl -fsSL --retry 2 --max-time 60 https://musl.libc.org/releases/musl-1.2.6.tar.gz -o "$src/musl-1.2.6.tar.gz" || \
             curl -fsSL --retry 2 --max-time 60 https://sources.buildroot.net/musl/musl-1.2.6.tar.gz -o "$src/musl-1.2.6.tar.gz"
-          uv run --no-sync python -IB tools/build_decoder.py --sources "$src" --output "$RUNNER_TEMP/decoder"
-      - name: Synthetic WAV and AAC, Tenon and PostgreSQL, no inference
-        run: |
-          uv run --no-sync python -B -m tests.audio --decoder-bin "$RUNNER_TEMP/decoder/bin" --encoder /usr/bin/ffmpeg
-          uv run --no-sync python -B -m tests.live --ear "$RUNNER_TEMP/Echo-As-Record" \
-            --ear-python "$RUNNER_TEMP/core-env/bin/python" --decoder-bin "$RUNNER_TEMP/decoder/bin" \
-            --tenon "$RUNNER_TEMP/tenon-host/target/release/tenon"
+          python=$(uv python find 3.14)
+          "$python" -IB tools/build_decoder.py --sources "$src" --output "$RUNNER_TEMP/decoder"
+          "$python" -BS -m tests.audio --decoder-bin "$RUNNER_TEMP/decoder/bin" --encoder /usr/bin/ffmpeg

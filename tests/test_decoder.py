@@ -1,4 +1,4 @@
-"""离线解码和窗口边界。真实受限 FFmpeg 的完整验证另见 tests/integration/audio.py。"""
+"""离线验证容器、PCM 时钟和受限进程；真实解码见 tests/audio.py。"""
 
 import asyncio
 import io
@@ -10,48 +10,17 @@ from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Event
+from typing import Any
 from unittest import IsolatedAsyncioTestCase, TestCase
 
-from tenon_sdk import Frame
-
-import audio_child
-from audio_container import aac_track, mp4_boxes, wav_track
-from audio_decoder import InvalidAudio, Tools, decode, decode_async
-from audio_layout import (
-    MAX_INPUT,
-    MAX_SECONDS,
-    RATE,
-    STEP,
-    duration,
-    ranges,
-)
+from modules.ambient import child
+from modules.ambient.container import aac_track, mp4_boxes, wav_track
+from modules.ambient.decoder import InvalidAudio, Tools, decode, decode_async
+from modules.ambient.pcm import MAX_INPUT, RATE, duration
 from tests.audio import tone
 
 
-class LayoutTests(TestCase):
-    def test_contiguous_limits_and_short_tail(self) -> None:
-        for n in (RATE - 1, 0, -1, MAX_SECONDS * RATE + 1, True):
-            with self.assertRaises(ValueError):
-                ranges(n)
-        for n in (
-            RATE,
-            STEP - 1,
-            STEP,
-            STEP + 1,
-            STEP + RATE,
-            STEP * 2 + 1,
-            MAX_SECONDS * RATE,
-        ):
-            cuts = ranges(n)
-            self.assertEqual(cuts[0][0], 0)
-            self.assertEqual(cuts[-1][1], n)
-            self.assertTrue(all(RATE <= hi - lo <= STEP for lo, hi in cuts))
-            self.assertEqual(sum(hi - lo for lo, hi in cuts), n)
-            self.assertEqual([hi for _, hi in cuts[:-1]], [lo for lo, _ in cuts[1:]])
-        self.assertEqual(
-            ranges(STEP + 1), [(0, STEP + 1 - RATE), (STEP + 1 - RATE, STEP + 1)]
-        )
-
+class ContainerTests(TestCase):
     def test_frame_duration_rounds_to_nearest_even_microsecond(self) -> None:
         self.assertEqual(duration(1), timedelta(microseconds=62))
         self.assertEqual(duration(3), timedelta(microseconds=188))
@@ -96,7 +65,7 @@ class LayoutTests(TestCase):
             "time_base": "1/16000",
             "duration_ts": RATE,
         }
-        packets: list[Frame] = [
+        packets: list[dict[str, Any]] = [
             {
                 "pos": str(i),
                 "size": "1",
@@ -106,7 +75,7 @@ class LayoutTests(TestCase):
             for i in range(16)
         ]
 
-        def track(s: Frame, ps: list[Frame]):
+        def track(s: dict[str, Any], ps: list[dict[str, Any]]):
             return aac_track(
                 bytearray(json.dumps({"streams": [s], "packets": ps}).encode()),
                 io.BytesIO(),
@@ -138,6 +107,7 @@ class ChildTests(IsolatedAsyncioTestCase):
         self.base = Path(self.enterContext(TemporaryDirectory(dir="/var/tmp")))
         self.tools = Tools(self.base / "ffmpeg", self.base / "ffprobe")
         self.input = self.enterContext(TemporaryFile(dir=self.base))
+        self.pcm = self.enterContext(TemporaryFile(dir=self.base))
         body = tone(RATE)
         self.size = len(body)
         self.input.write(body)
@@ -163,12 +133,22 @@ sys.stdout.buffer.write(bytes(32000))""")
                 self.input,
                 "audio/wav",
                 self.size,
-                self.base,
+                self.pcm,
                 Event(),
-                lambda _: None,
             ),
             RATE,
         )
+
+        self.assertEqual(self.pcm.read(), bytes(2 * RATE))
+
+    def test_pcm_target_must_be_anonymous_and_empty(self) -> None:
+        self.pcm.write(b"previous")
+        with (self.base / "named").open("w+b") as named:
+            for output in (named, self.pcm):
+                with self.assertRaisesRegex(ValueError, "anonymous"):
+                    decode(
+                        self.tools, self.input, "audio/wav", self.size, output, Event()
+                    )
 
     def test_launcher_limit_failure_has_a_private_exit_code(self) -> None:
         # 只在一次性解释器内注入系统调用失败，避免改变测试进程的硬限制。
@@ -185,14 +165,14 @@ resource.setrlimit = deny
 os.execve = lambda *args: os._exit(9)
 runpy.run_path(sys.argv[1], run_name='__main__')
 """,
-                audio_child.__file__,
+                child.__file__,
             ],
             env={},
             capture_output=True,
             check=False,
             timeout=5,
         )
-        self.assertEqual(result.returncode, audio_child.LAUNCH_FAILED)
+        self.assertEqual(result.returncode, child.LAUNCH_FAILED)
         self.assertEqual((result.stdout, result.stderr), (b"", b""))
 
     def test_exec_failure_is_not_invalid_audio(self) -> None:
@@ -204,9 +184,8 @@ runpy.run_path(sys.argv[1], run_name='__main__')
                 self.input,
                 "audio/wav",
                 self.size,
-                self.base,
+                self.pcm,
                 Event(),
-                lambda _: self.fail(),
             )
 
     def test_reject_short_overrun_and_late_nonzero_exit(self) -> None:
@@ -218,9 +197,8 @@ runpy.run_path(sys.argv[1], run_name='__main__')
                     self.input,
                     "audio/wav",
                     self.size,
-                    self.base,
+                    self.enterContext(TemporaryFile(dir=self.base)),
                     Event(),
-                    lambda _: self.fail("partial publication"),
                 )
 
     def test_reject_time_and_input_before_exec(self) -> None:
@@ -231,9 +209,8 @@ runpy.run_path(sys.argv[1], run_name='__main__')
                     self.input,
                     "audio/wav",
                     size,
-                    self.base,
+                    self.pcm,
                     Event(),
-                    lambda _: self.fail(),
                     clock=(timedelta(seconds=2), timedelta(milliseconds=1)),
                 )
 
@@ -246,9 +223,8 @@ runpy.run_path(sys.argv[1], run_name='__main__')
                 self.input,
                 "audio/wav",
                 self.size,
-                self.base,
+                self.pcm,
                 Event(),
-                lambda _: None,
                 budget=0.25,
             )
         self.assertLess(time.monotonic() - start, 4)
@@ -263,8 +239,7 @@ runpy.run_path(sys.argv[1], run_name='__main__')
                 self.input,
                 "audio/wav",
                 self.size,
-                self.base,
-                lambda _: None,
+                self.pcm,
                 (timedelta(seconds=1), timedelta(0)),
             )
         )

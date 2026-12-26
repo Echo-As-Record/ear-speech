@@ -7,8 +7,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import IO, Any
 
-from audio_layout import MAX_SECONDS, RATE, STEP, duration, instant
+from .pcm import MAX_SECONDS, RATE, duration, instant
 
+STEP = 30 * RATE
 TICK = RATE // 100  # 每个分数覆盖 10 ms，最后一个可能不足 10 ms。
 SPEECH = "/m/09x0r"
 MAX_RECORDS = 4096
@@ -135,7 +136,7 @@ def process(
             )
         ):
             raise ValueError("invalid ambient model metadata")
-        # 旧转写的 ranges 会移动不足一秒的尾窗，不能沿用其计算边界。
+        # 尾窗再短也不移动前一窗的边界。
         for offset in range(0, frames, STEP):
             count = min(STEP, frames - offset)
             window = pcm.read(2 * count)

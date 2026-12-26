@@ -1,29 +1,58 @@
 """用合成的逐类分数检验环境音处理，既不加载权重也不访问 Core。"""
 
+import json
 from collections.abc import Generator
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta
 from io import BytesIO
+from pathlib import Path
+from typing import Any
 from unittest import TestCase
 
-from tenon_sdk import Frame
+from modules.ambient.pcm import MAX_SECONDS, RATE
+from modules.ambient.processor import STEP, Model, Settings, process
 
-from audio_layout import RATE, STEP
-from modules.ambient.processor import Model, Settings, process
-from tests.test_ambient_contract import load
-
-VECTORS = load("vectors")
+type Frame = dict[str, Any]
+TESTS = Path(__file__).parent
+SPEC: Frame = json.loads(
+    (TESTS.parent / "modules/ambient/description.json").read_text(encoding="utf-8")
+)
+VECTORS: Frame = json.loads(
+    (TESTS / "ambient.vectors.json").read_text(encoding="utf-8")
+)
 ORIGIN = datetime.fromisoformat(VECTORS["clock_origin"])
 LABELS: dict[str, str] = VECTORS["labels"]
 DEFAULTS: Frame = {
-    k: rule["default"]
-    for k, rule in load("description")["settings"]["properties"].items()
+    k: rule["default"] for k, rule in SPEC["settings"]["properties"].items()
 }
 VERSION = "synthetic-protocol-only"
 RAIN = "/m/06mb1"
 
 
 class EventTests(TestCase):
+    def test_description_matches_sample_and_defaults(self) -> None:
+        sample = VECTORS["example_record"]
+        (output,) = SPEC["outputs"]
+        (fmt,) = SPEC["formats"]
+        self.assertEqual(output, {k: sample[k] for k in output})
+        self.assertEqual(fmt["name"], output["format"])
+        self.assertEqual(set(sample["data"]), set(fmt["definition"]["required"]))
+        self.assertEqual(Settings.parse(DEFAULTS), Settings(0.5, 200, "all"))
+        self.assertEqual(
+            SPEC["settings"]["properties"]["category_filter"]["enum"],
+            ["all", "exclude_speech"],
+        )
+        self.assertEqual((VECTORS["tick_ms"], VECTORS["window_ticks"]), (10, 3000))
+        cases = VECTORS["cases"]
+        self.assertTrue(cases)
+        self.assertEqual(len({c["name"] for c in cases}), len(cases))
+
+    def test_invalid_frame_counts(self) -> None:
+        model = Model(VERSION, LABELS, lambda _: self.fail("unexpected inference"))
+        for frames in (RATE - 1, 0, -1, MAX_SECONDS * RATE + 1, True):
+            with self.assertRaisesRegex(ValueError, "duration"):
+                process(BytesIO(), frames, ORIGIN, DEFAULTS, nullcontext(model))
+
     def test_all_vectors(self) -> None:
         for case in VECTORS["cases"]:
             with self.subTest(case=case["name"]):
