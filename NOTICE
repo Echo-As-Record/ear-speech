@@ -12,8 +12,9 @@ Related tests were adapted from tests/test_speech.py, tests/test_resident.py,
 tests/test_segments.py and tests/integration/{speech,audio}.py at that revision.
 The original project history remains in the source repository.
 
-This license does not relicense third-party materials. Runtime packages built
-by the author tool include tenon-module-sdk and TENON-LICENSE (Apache-2.0).
+The short-recording prototype was retired. Its audio input, decoder and tests
+were adapted for ambient sound events. This license does not relicense
+third-party materials.
 The optional decoder tool builds FFmpeg (LGPL-2.1-or-later configuration) and
 musl separately; keep their accompanying licenses, notices, source archives and
 rebuild instructions together when distributing that bundle. Neither those

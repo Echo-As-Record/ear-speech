@@ -9,22 +9,15 @@ import struct
 import subprocess
 import sys
 import time
-from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
-from tempfile import TemporaryFile
 from threading import Event
 from typing import IO
 
-if __package__:
-    from .audio_child import LAUNCH_FAILED
-    from .audio_container import Track, aac_track, mp4_boxes, wav_track
-    from .audio_layout import MAX_INPUT, RATE, duration, ranges
-else:  # Tenon 独立交付包保留原有扁平布局。
-    from audio_child import LAUNCH_FAILED
-    from audio_container import Track, aac_track, mp4_boxes, wav_track
-    from audio_layout import MAX_INPUT, RATE, duration, ranges
+from .child import LAUNCH_FAILED
+from .container import Track, aac_track, mp4_boxes, wav_track
+from .pcm import MAX_INPUT, RATE, duration
 
 BUDGET = 35.0
 PROBE_LIMIT = 16 << 20
@@ -82,13 +75,6 @@ class Tools:
                 raise ValueError("requires an fd/pipe only build")
 
 
-@dataclass(frozen=True)
-class Segment:
-    first_frame: int
-    after_frame: int
-    pcm_s16le: bytes
-
-
 def _check(stop: Event, deadline: float) -> None:
     if stop.is_set() or time.monotonic() >= deadline:
         raise TimeoutError("decoder interrupted")
@@ -105,7 +91,7 @@ def _pipe(
 ) -> tuple[bytearray, int]:
     _check(stop, deadline)
     source.seek(0)
-    launcher = Path(__file__).resolve().with_name("audio_child.py")
+    launcher = Path(__file__).resolve().with_name("child.py")
     # Keep the decoder in the Tenon module's group. No shell, filename, credential,
     # writable input descriptor, extra inherited FD or public stderr.
     child = subprocess.Popen(
@@ -219,23 +205,24 @@ def decode(
     spool: IO[bytes],
     media: str,
     size: int,
-    scratch: Path,
+    pcm: IO[bytes],
     stop: Event,
-    consume: Callable[[Segment], None],
     *,
     budget: float = BUDGET,
     clock: tuple[timedelta, timedelta] | None = None,
 ) -> int:
-    """Deliver validated PCM in order, without retaining PCM after the attempt.
-
-    `consume` is internal, bounded and side-effect free. Never publish a partial list.
-    """
+    """调用方提供空的匿名临时文件。成功时返回帧数，PCM 已回到起点。"""
+    target = os.fstat(pcm.fileno())
+    if (
+        not stat.S_ISREG(target.st_mode)
+        or target.st_nlink
+        or target.st_size
+        or pcm.tell()
+    ):
+        raise ValueError("expected an empty anonymous PCM file")
     deadline = time.monotonic() + budget
     spool.flush()
-    with (
-        open(f"/proc/self/fd/{spool.fileno()}", "rb", buffering=0) as src,
-        TemporaryFile(dir=scratch) as pcm,
-    ):
+    with open(f"/proc/self/fd/{spool.fileno()}", "rb", buffering=0) as src:
         track = _inspect(tools, src, size, media, stop, deadline)
         if clock is not None:
             span, tolerance = clock
@@ -281,12 +268,6 @@ def decode(
         # Only a packet-table-justified AAC suffix may be discarded. Never synthesize missing frames.
         pcm.truncate(2 * track.frames)
         pcm.seek(0)
-        for first, after in ranges(track.frames):
-            _check(stop, deadline)
-            data = pcm.read(2 * (after - first))
-            if len(data) != 2 * (after - first):
-                raise OSError("incomplete PCM")
-            consume(Segment(first, after, data))
         _check(stop, deadline)
         return track.frames
 
@@ -296,15 +277,12 @@ async def decode_async(
     spool: IO[bytes],
     media: str,
     size: int,
-    scratch: Path,
-    consume: Callable[[Segment], None],
+    pcm: IO[bytes],
     clock: tuple[timedelta, timedelta],
 ) -> int:
     stop = Event()
     job = asyncio.create_task(
-        asyncio.to_thread(
-            decode, tools, spool, media, size, scratch, stop, consume, clock=clock
-        )
+        asyncio.to_thread(decode, tools, spool, media, size, pcm, stop, clock=clock)
     )
     # wait 不向线程任务传播取消。即使宿主关闭和绑定失效同时到达，也先回收
     # 子进程并消费线程结果，不能提前关闭仍在使用的匿名输入。

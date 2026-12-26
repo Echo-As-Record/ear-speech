@@ -1,4 +1,4 @@
-"""解码前校验受限容器。MOV 逻辑改编自同仓 26563fb 的
+"""解码前校验受限容器。MOV 逻辑改编自 Echo-As-Record 26563fb 的
 modules/preprocessing/recording/src/ear_adapter/recognition_decode.py。
 只支持普通单音轨 AAC-LC 和 PCM16 WAV，不接受播放列表或引用其他文件。
 """
@@ -9,10 +9,7 @@ import struct
 from dataclasses import dataclass
 from typing import IO, Any
 
-if __package__:
-    from .audio_layout import MAX_SECONDS, RATE
-else:  # Tenon 独立交付包保留原有扁平布局。
-    from audio_layout import MAX_SECONDS, RATE
+from .pcm import MAX_SECONDS, RATE
 
 _AAC_FRAME = 1024
 _APPLE_DELAY = 2112
@@ -168,7 +165,7 @@ def aac_track(
     declared = s["duration_ts"]
     apple = s["start_pts"] == _APPLE_DELAY
     if apple:
-        _require(codec == "aac" and rate == RATE and s["channels"] == 1)
+        _require(rate == RATE and s["channels"] == 1)
         _require(type(declared) is int and declared % _AAC_FRAME == 0)
         frames = _apple_frames(source, moov, declared)
         _require(rate <= frames <= MAX_SECONDS * rate)
@@ -198,7 +195,7 @@ def aac_track(
                     }
                 ]
             )
-        elif i == 0 and codec == "aac" and pts == -_AAC_FRAME:
+        elif i == 0 and pts == -_AAC_FRAME:
             # Permit only one explicitly signalled priming frame, skipped by FFmpeg.
             _require(
                 n == _AAC_FRAME
@@ -215,9 +212,8 @@ def aac_track(
         elif side_data:
             raise ValueError
         _require(pts == clock)
-        if codec == "aac":
-            _require(n == _AAC_FRAME or (i == len(packets) - 1 and n < _AAC_FRAME))
-            tail = _AAC_FRAME - n
+        _require(n == _AAC_FRAME or (i == len(packets) - 1 and n < _AAC_FRAME))
+        tail = _AAC_FRAME - n
         clock += n
         _require(clock <= declared)
     _require(cursor == limit and clock == declared)

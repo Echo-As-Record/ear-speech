@@ -49,9 +49,9 @@ FLAGS = (
     "--enable-ffprobe",
     "--enable-protocol=fd,pipe",
     "--enable-demuxer=mov,wav",
-    "--enable-decoder=aac,alac,pcm_s16le",
+    "--enable-decoder=aac,pcm_s16le",
     "--enable-encoder=pcm_s16le",
-    "--enable-muxer=pcm_s16le,wav",
+    "--enable-muxer=pcm_s16le",
     "--enable-filter=aresample,aformat,anull",
 )
 
